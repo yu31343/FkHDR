@@ -43,7 +43,7 @@ android {
             signingConfig = signer
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
             signingConfig = signer
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
