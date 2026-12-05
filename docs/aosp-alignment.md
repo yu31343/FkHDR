@@ -2,7 +2,7 @@
 
 > 当前实现：FkHDR v1.8.1（versionCode 35，libxposed API 102）。审查对象是 `hdr-module/`；`module/`（legacy API 82）只作历史参考。
 > 设计原则：GENERIC 兜底和 watcher 始终安装；专项链路只是运行时健康开关；不把启动期静态探测当作永久事实。
-> 验证状态：本轮宿主回归、构建与 Lint 已通过，见 §8。v1.7.6 的 Android 15 / HyperOS 手机与 Android 16 / ColorOS 平板验收、v1.8.0 的平板 SDR 压暗结果均为历史样本，不代表本轮源码或 Android 12 真机验收。
+> 验证状态：本轮宿主回归、构建与 Lint 已通过；OPD2404 / Android 16 / ColorOS 真机发现的 cap 热更新缺陷已修复并复测，见 §8 与 [2026-12-05 真机记录](device-validation-2026-12-05.md)。v1.7.6 与 v1.8.0 的设备数据仍按历史样本保留，不能代替 Android 12 真机验收。
 
 ## API 适用范围
 
@@ -110,8 +110,9 @@ v1.7.0 把入口从 legacy 的 `de.robv.android.xposed:api:82` 换成 `io.github
 上限存在 `Settings.System hdr_ratio_max`（默认 5.0，范围 1.0–20.0），界面滑块写入，system_server 侧不需要重启：
 
 - `ratioCap()` 的缓存 TTL 是 1 秒，值一变就打印 `read app ratio cap X -> Y`；
-- watcher 每次唤醒调 `syncRatioCap()`，变化时打印 `app ratio cap X -> Y, applying live` 并按新端点重装 spline（`y=[cap, 1.0]`），所以系统自算的比值立刻跟着变；
-- 模块代发的比值都过 `cappedRatio()`：上限调低后当前 HDR 会话会被直接收口，不必等下一次内容变化。
+- watcher 每次唤醒调 `syncRatioCap()`，变化时打印 `app ratio cap X -> Y, applying live`，并更新已安装 spline 的端点（`y=[cap, 1.0]`）；
+- 活跃 ColorOS 会话通过 DPC handler 请求亮度重算，再由实际 nits 产生比值。队列任务检查开关、HDR 状态与会话 generation，缺失 handler 时延后重试；不提前只改发布比值；
+- 原生 clamp 和 GENERIC fallback 的平滑输出均受本次目标约束，fallback 的面板曲线也受 App 上限约束。模块代发比值仍经过 `cappedRatio()`；放宽上限不保证输出始终达到上限。
 
 实测（Android 15 手机，HDR 播放中改上限）：`dumpsys display` 的 `hdrSdrRatio` 在 cap 5.0 时是 4.965725，改成 2.0 后是 2.0，改回 5.0 后是 4.2025065；三次都是 1 秒内完成，没有重启 system_server，也没有重启被测应用。
 
@@ -288,10 +289,10 @@ HDR 内容关掉之后，窗口属性里的 colorMode 可能还带着 HDR（实�
 
 ### 本轮宿主验证（2026-12-05）
 
-- 60 项回归通过：主线 HDR 21、边界 15、legacy 15、播放器 9；系统下限调整后另行复核 API 31/36 加载边界。夹具直接编译/提取当前源码，运行方式和限制见 [tests/README.md](../tests/README.md)。
-- 主模块 release、legacy release 与播放器 debug 构建，以及对应 Lint 通过。Lint 为 0 错误，警告数分别为 7 / 20 / 8，仍含私有接口与现有备份策略等警告。
+- 首次修复共 60 项回归通过：主线 HDR 21、边界 15、legacy 15、播放器 9；系统下限调整后另行复核 API 31/36 加载边界。本次 cap 修复新增 9 项，完整主链 30/30 通过。夹具直接编译/提取生产源码，运行方式和限制见 [tests/README.md](../tests/README.md)。
+- 首次主模块 release、legacy release 与播放器 debug 构建及对应 Lint 通过，0 错误，警告数分别为 7 / 20 / 8。本次仅重建修改过的主模块，release 与 Lint 通过，仍为 0 错误、7 警告。
 - 三个打包 APK 的最低 API 均已用 `aapt2` 核对为 31。主模块版本仍为 `versionCode = 35` / `versionName = "1.8.1"`。
-- 宿主回归和构建无法证明 OEM 反射、Binder/SELinux、面板亮度或 HWC 行为；本轮源码尚未做真机回归，尤其没有 Android 12/12L/13 的验收记录。
+- 本轮已在 OPD2404 / Android 16 / ColorOS 16.0.1.301 复测 cap、SDR/HDR、开关、快速重播、布局变化及 EOF，20 个修复后快照通过。首轮还覆盖播放器初始化错误、MediaSession stop 与进程死亡。完整范围与构建身份见 [真机回归记录](device-validation-2026-12-05.md)。SF nits 与 DPC 均为逻辑读数，未作亮度计测量。
 
 ### 历史真机记录（v1.7.x / v1.8.0）
 
@@ -312,7 +313,7 @@ Redmi 22041216C / Android 15 / HyperOS / LSPosed 2.2.1（框架 apiVersion=102�
 
 ### 仍存在的 GAP
 
-- 本轮源码尚未完成真机回归；Android 12/12L/13 仅有支持策略和宿主边界检查，不是实机通过。
+- 本轮真机仅覆盖所列 OPD2404 / Android 16 / ColorOS；Android 12/12L/13 及其它未列系统仍只有支持策略或宿主边界检查，不能称实机通过。
 
 - 历史补充：v1.7.6 退出回落实测（一加平板 Pro / Android 16 / ColorOS）：验收 App 开 HDR 6 秒后关闭，`hdrSdrRatio` 从 5.000007 降到 4.6617727（t+1）、1.0（t+2），`screen_brightness` 1660 → 1540 → 718；1 秒内快速开/关后 `t+4` 起恒为 1.0；真 HDR 视频停止后 `stop+4 3.59 → stop+5 1.0`。日志侧伴随 `hdr off but vendor boosting ... (suppressed)` 与 `ratio restored 1.0 on HDR exit (was ...)`。
 - 历史记录只覆盖两台设备：Android 15 / HyperOS 手机与 Android 16 / ColorOS 平板；其它 ROM、其它 LSPosed 版本与无 root 场景未测。

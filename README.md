@@ -62,14 +62,16 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties   # 或用你自己的 SDK 路�
 
 ## 验收状态
 
-最近一次完整实机验收是 **v1.7.6**，v1.8.0 在同一台平板上复验 SDR 压暗。下表是指定版本、设备与 ROM 的历史样本，**不代表本轮源码或 Android 12 已完成真机验收**：
+**2026-12-05 本轮真机回归**：在一加平板 Pro OPD2404、Android 16 / API 36、ColorOS 16.0.1.301 上发现并修复了上限热更新只改发布比值、未同步亮度的问题。新 APK 的 20 个有效快照覆盖 SDR/HDR、5→2→5、cap 1、禁用及重新启用、半屏切换、快速重播与 EOF；亮度逻辑读数、device/base ratio 与矩阵保持一致，退出恢复基线。设备、构建哈希、首轮异常场景及未覆盖范围见 [真机回归记录](docs/device-validation-2026-12-05.md)。本轮没有 Android 12 真机结论，也没有亮度计测量。
+
+下表保留 v1.7.6 验收与 v1.8.0 SDR 压暗复验的历史样本，只对应当时的版本、设备与 ROM：
 
 | 设备 | 系统 | 结果 |
 |---|---|---|
 | Redmi 22041216C | Android 15 / HyperOS | 专项链（spline + 比值接管）自算，验收 App 比率 4.37、面板提亮 ✔ |
 | 一加平板 Pro OPD2404 | Android 16 / ColorOS | 原生驱动提亮 + GENERIC 兜底，比率 8.51210、逻辑峰值 1728 cd/m²；关掉 HDR 后 2 秒回落 `1.0`；SDR 压暗系数 0.2 覆盖 17 个窗口并复位 |
 
-本轮修复已通过 60 项宿主回归；调整系统下限后另行通过 API 31/36 加载边界检查、三个 APK 的构建与 Lint（0 错误，仍有警告），并核对打包后的最低 API 均为 31。宿主检查的覆盖范围见 [tests/README.md](tests/README.md)，不能替代面板、HWC 与 ROM 的真机验证。
+此前修复已通过 60 项宿主回归、API 31/36 加载边界、三个 APK 的构建与 Lint，并核对最低 API 均为 31。本次热更新修复新增 9 项回归，完整主链 30/30 通过；主模块重新构建与 Lint 通过（0 错误、7 警告）。宿主检查的覆盖范围见 [tests/README.md](tests/README.md)。
 
 ## 已知边界
 
@@ -85,6 +87,7 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties   # 或用你自己的 SDK 路�
 |---|---|
 | [`hdr-module/README.md`](hdr-module/README.md) | 模块当前行为、安装与开关、日志判读、构建与验收记录（**权威**） |
 | [`docs/aosp-alignment.md`](docs/aosp-alignment.md) | 每个钩子对应的 AOSP 代码位置与取舍、三个会黑屏的坑、面板级压暗的硬件边界 |
+| [`docs/device-validation-2026-12-05.md`](docs/device-validation-2026-12-05.md) | 本轮 Android 16 / ColorOS 真机回归、热更新缺陷与修复后读数、部署身份及覆盖边界 |
 | [`docs/root-cause-framework.md`](docs/root-cause-framework.md) | ColorOS 16（Android 16）HDR/SDR 比率与亮度链路的完整逆向 |
 | [`docs/root-cause-oplus.md`](docs/root-cause-oplus.md) | 同一条链路在 OPPO/一加（OPD2404）上的差异 |
 | [`docs/c17-root-cause.md`](docs/c17-root-cause.md) | ColorOS 17（Android 17 / SDK 37）提亮失效的根因 |
@@ -95,7 +98,7 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties   # 或用你自己的 SDK 路�
 | [`docs/HANDOFF.md`](docs/HANDOFF.md) | 会话交接记录（历史版本口径） |
 | [`docs/history/`](docs/history) | 早期 legacy 模块（`module/`）的验收记录 |
 
-除 `aosp-alignment.md` 与 `hdr-module/README.md` 外，其余 `docs/` 正文都带「历史记录」横幅，只描述当时的样本，不要拿里面的旧数值当当前版本的验收证据。
+`aosp-alignment.md`、`hdr-module/README.md` 与按日期保存的真机回归记录描述本轮状态；其他历史文档只描述当时样本，不要拿旧数值当当前版本的验收证据。
 
 ## 许可
 

@@ -224,8 +224,9 @@ su -c 'killall system_server'
 `hdr_ratio_max`（Settings.System，默认 5.0，范围 1.0–20.0）由界面滑块写入，写进去之后：
 
 - `ratioCap()` 的缓存 TTL 是 1 秒，值一变就打印 `read app ratio cap X -> Y`；
-- watcher 每次唤醒调 `syncRatioCap()`，打印 `app ratio cap X -> Y, applying live`，并按新端点重装 spline（`y=[cap, 1.0]`）；
-- 模块代发的比值都过 `cappedRatio()`，上限调低后当前会话立刻收口。
+- watcher 每次唤醒调 `syncRatioCap()`，打印 `app ratio cap X -> Y, applying live`，并更新已安装 spline 的端点（`y=[cap, 1.0]`）；
+- 活跃 ColorOS 会话在 DPC handler 线程上请求亮度重算，再由实际 nits 产生比值，避免只改发布比值而保留旧亮度。任务执行前检查开关、HDR 状态与会话 generation；尚未捕获 handler 时延后重试；
+- 原生后处理和 GENERIC 兜底的下降目标都设硬上限，平滑旧值不能越过新目标；兜底取面板曲线与 App 上限的较小值。模块代发的比值仍经过 `cappedRatio()`。放宽上限允许提亮，不保证始终达到该值。
 
 历史实测（Android 15 手机，HDR 播放中拖动滑块）：`dumpsys display` 的 `hdrSdrRatio` 在 cap 5.0 时 4.965725，改成 2.0 后 2.0，改回 5.0 后 4.2025065；每次 1 秒内完成，不需要重启 system_server 或应用。该读数不是当前源码的复验。当前上限作用于模块计算的亮度目标、可用 spline 端点、厂商后处理 nit 目标与模块代发比值；厂商完全独立发布的读数是否同步受限，仍需逐 ROM 验证。
 
@@ -342,6 +343,8 @@ v1.8.0 在同一台平板上复验（探针播放器播 HDR10 测试片）：
 ## 验证与 GAP
 
 - **本轮宿主验证（2026-12-05）**：主线、边界、legacy 与播放器共 60 项回归通过；系统下限调整后另行复核 API 31/36 加载边界。主模块 release、legacy release 与播放器 debug 构建及对应 Lint 通过（0 错误，警告数分别为 7 / 20 / 8）；三个 APK 的打包最低 API 均已核对为 31。测试运行方式和夹具边界见 [tests/README.md](../tests/README.md)。
+- **真机发现后的追加修复**：ColorOS 上限热更新改为 DPC 重算，原生与 fallback 的下降目标均受限。新增 9 项源码回归，完整主链 30/30 通过；主模块重新构建与 Lint 通过（0 错误、7 警告）。媒体生命周期夹具的后台竞争另以测试同步消除，未因此修改生产逻辑。
+- **本轮真机回归**：OPD2404、Android 16 / API 36、ColorOS 16.0.1.301。新 APK 的 20 个有效快照通过，SF nits 比随 cap 5→2→5 约为 5.000007→2.000768→5.000007，device/base ratio 与 SDR 矩阵近似反比对齐；SDR、cap 1、禁用/重新启用、半屏切换、快速重播及 EOF 清理通过。数值是系统逻辑读数，未使用亮度计；原始失败记录与首轮播放器异常场景见 [真机回归记录](../docs/device-validation-2026-12-05.md)。
 - **历史真机样本**：v1.7.6 的 Android 15 / HyperOS 手机与 Android 16 / ColorOS 平板，以及 v1.8.0 的平板 SDR 压暗记录见上文。这些结果只对应当时的版本、设备和 ROM，不能作为本轮源码、所有 Android 12+ 设备或所有功能的验收证据。
-- **仍待验证**：本轮源码的真机回归，尤其 Android 12/12L/13；其它 ROM 和框架版本；多显示器实例隔离；仪器化测试；游戏全屏 Surface 的观感。历史 OPD2404 样机缺少 spline、矩阵仅对 CLIENT 图层可见生效的结论，也需逐设备复核。
+- **仍待验证**：Android 12/12L/13 及本轮未列系统的真机；其它设备、ROM 和框架版本；专项链；多显示器及多用户隔离；仪器化测试；游戏全屏 Surface 的观感。该 OPD2404 ROM 仍缺少 spline；矩阵可见覆盖范围和硬件合成效果需逐设备复核。
 - 宿主夹具无法证明 OEM 反射、Binder/SELinux、面板亮度或 HWC 行为。完整契约见 [docs/aosp-alignment.md](../docs/aosp-alignment.md)。
