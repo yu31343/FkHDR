@@ -124,15 +124,17 @@ public class PlayerEngine {
             }
 
             running = true;
+            setState("PLAYING");
+            if (!running) return;
             vThread = new Thread(this::videoLoop, "vp-video");
             vThread.start();
             if (aCodec != null) {
                 aThread = new Thread(this::audioLoop, "vp-audio");
                 aThread.start();
             }
-            setState("PLAYING");
         } catch (Throwable t) {
             Log.e(TAG, "start failed: " + t, t);
+            running = false;
             listener.onError("start failed: " + t);
             releaseAll();
             setState("ERROR");
@@ -155,13 +157,13 @@ public class PlayerEngine {
         Thread at = aThread;
         vThread = null;
         aThread = null;
-        if (vt != null) {
+        if (vt != null && vt != Thread.currentThread()) {
             try {
                 vt.join(2000);
             } catch (InterruptedException ignored) {
             }
         }
-        if (at != null) {
+        if (at != null && at != Thread.currentThread()) {
             try {
                 at.join(2000);
             } catch (InterruptedException ignored) {
@@ -227,6 +229,7 @@ public class PlayerEngine {
                     vCodec.releaseOutputBuffer(outIdx, render);
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 && inputDone) {
                         Log.i(TAG, "video EOS reached, total frames=" + frames);
+                        running = false;
                         setState("ENDED");
                         break;
                     }
@@ -234,8 +237,10 @@ public class PlayerEngine {
             }
         } catch (Throwable t) {
             if (running) {
+                running = false;
                 Log.e(TAG, "video loop error: " + t, t);
                 listener.onError("video loop: " + t);
+                setState("ERROR");
             }
         }
     }

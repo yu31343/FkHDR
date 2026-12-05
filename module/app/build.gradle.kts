@@ -11,7 +11,7 @@ android {
 
     defaultConfig {
         applicationId = "io.github.benbaobaoshigemi.fkoscreen"
-        minSdk = 26
+        minSdk = 31
         targetSdk = 34
         versionCode = 20
         versionName = "1.9.4"

@@ -35,7 +35,7 @@ import de.robv.android.xposed.XposedHelpers
  * 不生效时日志能直接区分：「类没找到 / hook 没挂上 / feature 没开 /
  * 系统没调 postProcessing / 提亮被上限截断」。
  *
- * 关闭：setprop persist.sys.fkoscreen.hdr_fix 0（重启生效）
+ * 关闭：setprop persist.sys.fkoscreen.hdr_fix 0（最多 5 秒内撤回模块提亮）
  * 倍数：setprop persist.sys.fkoscreen.hdr_factor 2.0（默认 100，由面板上限截断）
  */
 object HdrBoostHook {
@@ -969,6 +969,7 @@ object HdrBoostHook {
      */
     private fun pushAospBrightness(boost: Boolean) {
         if (!aospMode) return
+        if (boost && !enabled()) return
         val dev = aospDev
         if (dev == null) {
             logEvery("aospnodev", 5000L) {
@@ -1003,6 +1004,7 @@ object HdrBoostHook {
             return
         }
         val task = Runnable {
+            if (boost != hdrOn || (boost && !enabled())) return@Runnable
             try {
                 val m = dev.javaClass.declaredMethods.firstOrNull {
                     it.name == "requestDisplayStateLocked" &&
@@ -1133,7 +1135,7 @@ object HdrBoostHook {
     @Volatile private var ratioResolved = false
 
     private fun pushRatioDirect(inner: Any, args: Array<Any?>) {
-        if (!aospMode || !enabled()) return
+        if (!aospMode || (!enabled() && hdrOn)) return
         // HDR 期间必算；HDR 结束后 5s 内也算一次，把比值收回 1.0
         if (!hdrOn && android.os.SystemClock.elapsedRealtime() >= gateUntil) return
         try {
@@ -1279,10 +1281,10 @@ object HdrBoostHook {
     // 播放器永远不会把窗口 colorMode 设成 COLOR_MODE_HDR，所以「只看窗口」的视频永远不生效。
     // 这里补一条独立的视频信号：system_server 里的 MediaSessionStack 能拿到所有会话的
     // 播放状态与包名；只要「前台应用正在播放媒体」就视为 HDR 场景，交给同一套提亮链。
-    private val playingPkgs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val playingPkgs = java.util.concurrent.ConcurrentHashMap<Any, String>()
 
-    /** 拥有媒体会话的应用（不限播放状态）。系统视频播放器就是靠这条能被识别到。 */
-    private val sessionPkgs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** 按会话记录所属应用，避免移除同包的一个会话时丢掉其它仍存活的会话。 */
+    private val sessionPkgs = java.util.concurrent.ConcurrentHashMap<Any, String>()
 
     private fun videoEnabled(): Boolean = prop(PROP_VIDEO, "1") != "0"
 
@@ -1290,7 +1292,6 @@ object HdrBoostHook {
         val cls = XposedHelpers.findClass("com.android.server.media.MediaSessionStack", classLoader)
         val hook = object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
-                if (!enabled() || !videoEnabled()) return
                 val rec = param.args.getOrNull(0) ?: return
                 noteSession(rec)
             }
@@ -1299,24 +1300,18 @@ object HdrBoostHook {
         n += hookAll(cls, "addSession", object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 recheckNow()
-                if (!enabled() || !videoEnabled()) return
                 noteSession(param.args.getOrNull(0) ?: return)
             }
         })
         n += hookAll(cls, "removeSession", object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 val rec = param.args.getOrNull(0) ?: return
-                try {
-                    val pkg = XposedHelpers.callMethod(rec, "getPackageName") as? String ?: return
-                    playingPkgs.remove(pkg)
-                    sessionPkgs.remove(pkg)
-                } catch (_: Throwable) {
-                }
+                playingPkgs.remove(rec)
+                sessionPkgs.remove(rec)
             }
         })
         n += hookAll(cls, "joinSession2Stack", object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
-                if (!enabled() || !videoEnabled()) return
                 noteSession(param.args.getOrNull(0) ?: return)
             }
         })
@@ -1329,7 +1324,7 @@ object HdrBoostHook {
     private fun noteSession(rec: Any) {
         try {
             val pkg = XposedHelpers.callMethod(rec, "getPackageName") as? String ?: return
-            sessionPkgs[pkg] = android.os.SystemClock.elapsedRealtime()
+            sessionPkgs[rec] = pkg
             var state = -1
             try {
                 state = XposedHelpers.getIntField(rec, "mPlaybackState")
@@ -1342,7 +1337,7 @@ object HdrBoostHook {
                 }
             }
             if (state == PLAYBACK_PLAYING) {
-                playingPkgs[pkg] = android.os.SystemClock.elapsedRealtime()
+                playingPkgs[rec] = pkg
             } else {
                 // 不是播放态：立刻清掉，而不是等超时
                 var st2 = state
@@ -1353,7 +1348,7 @@ object HdrBoostHook {
                     } catch (_: Throwable) {
                     }
                 }
-                if (st2 != PLAYBACK_PLAYING) playingPkgs.remove(pkg)
+                if (st2 != PLAYBACK_PLAYING) playingPkgs.remove(rec)
             }
         } catch (_: Throwable) {
         }
@@ -1362,27 +1357,13 @@ object HdrBoostHook {
     /**
      * 前台是否"正在放视频"。
      *
-     * 只认两个条件同时成立，绝不看音频（音频误判面太大：任何媒体播放都会命中）：
-     *   ① 前台应用自己发布了处于 PLAYING 的 MediaSession（说明它在放内容）
-     *   ② 前台窗口是全屏/沉浸态（视频播放的典型形态，音乐 App 通常不是）
-     *
-     * 全屏判据优先用 FLAG_FULLSCREEN，取不到则退化为"窗口高度 ≥ 屏幕高度 95%"。
+     * 前台应用持有媒体会话，且 SurfaceFlinger 存在 HDR 内容时才提亮。
+     * 会话由 removeSession 撤销，不能把最后一次状态变化当作到期时间：长视频可能全程不再回调。
      */
     private fun videoPlaying(): Boolean {
         if (!videoEnabled()) return false
-        val now = android.os.SystemClock.elapsedRealtime()
-        val it = playingPkgs.entries.iterator()
-        while (it.hasNext()) {
-            val e = it.next()
-            if (now - e.value > 30000L) it.remove()
-        }
-        val it2 = sessionPkgs.entries.iterator()
-        while (it2.hasNext()) {
-            val e = it2.next()
-            if (now - e.value > 600000L) it2.remove()
-        }
         val pkg = focusedPackage() ?: return false
-        if (!playingPkgs.containsKey(pkg) && !sessionPkgs.containsKey(pkg)) return false
+        if (!playingPkgs.containsValue(pkg) && !sessionPkgs.containsValue(pkg)) return false
         // 只要该应用有媒体会话即算（不再要求全屏/半屏，HDR 内容为准）
         // ★ 关键闸门：必须拿到「HDR 内容」证据，普通 SDR 视频一律不提亮。
         // 证据来自 SurfaceFlinger：图层携带 HDR 元数据时 SF 才认为在放 HDR
@@ -1601,13 +1582,40 @@ object HdrBoostHook {
     }
 
     // ── 状态机 ──────────────────────────────────────────────
+    private fun disableHdr() {
+        val wasOn = hdrOn
+        hdrOn = false
+        hdrOffSince = 0L
+        hdrWindows.clear()
+        hdrMetaCache = null
+        hdrMetaAt = 0L
+        if (!wasOn) return
+        gateUntil = android.os.SystemClock.elapsedRealtime() + 5000L
+        val driver = hdrEnhance
+        if (driver != null) {
+            for (field in arrayOf("mEnterWhiteApp", "mNeedToEnhanceBrightness")) {
+                try {
+                    XposedHelpers.setBooleanField(driver, field, false)
+                } catch (_: Throwable) {
+                }
+            }
+            // 关闭期间 checkIsPlayingHDR 的 after-hook 已停用，必须直接撤回原生驱动状态。
+            callPriv(driver, "exitEnhanceBrightness")
+        }
+        requestPowerUpdate()
+        pushAospBrightness(false)
+        XposedBridge.log("$TAG: disabled, restoring SDR brightness")
+    }
+
     private fun startWatcher() {
         Thread {
             while (true) {
                 try {
                     // 三条信号：① 焦点窗口 colorMode ② 视频播放中 ③ 兜底（relayout 集合 / SF）
-                    val focus = focusedWindowHdr()
-                    val video = videoPlaying()
+                    val active = enabled()
+                    if (!active) disableHdr()
+                    val focus = if (active) focusedWindowHdr() else false
+                    val video = active && videoPlaying()
                     val raw = when {
                         focus == true -> true
                         video -> true

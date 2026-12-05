@@ -173,7 +173,8 @@ object ColorBallCalculator {
         val rawPercent = (dist / radius.toDouble()).coerceIn(0.0, 1.0)
         val pointPercent = mapPointPercentInnerOuter(rawPercent)
 
-        val deg = Math.toDegrees(angle.toDouble())
+        // atan2 的 ±PI 转成 Float 后略超出边界，需夹回端点，避免落入品红兜底扇区。
+        val deg = Math.toDegrees(angle.toDouble()).coerceIn(-180.0, 180.0)
         val dAbs = Math.abs(deg)
 
         val rVal: Int
@@ -194,7 +195,7 @@ object ColorBallCalculator {
                 bVal = (maxVal - (rangeDis * pointPercent)).toInt()
             }
             deg < -150.0 && deg >= -180.0 -> {
-                val rInterp = minVal + ((180.0 - dAbs) / 60.0) * rangeDis
+                val rInterp = minVal + ((210.0 - dAbs) / 60.0) * rangeDis
                 rVal = (maxVal - ((maxVal - rInterp) * pointPercent)).toInt()
                 gVal = maxVal
                 bVal = (maxVal - (rangeDis * pointPercent)).toInt()
@@ -366,7 +367,7 @@ object ColorBallCalculator {
             Settings.System.getFloat(cr, KEY_POINT_Y, -1.0f)
         } catch (_: Throwable) { -1.0f }
 
-        if (mode == 2 || (x <= 0.0f && y <= 0.0f)) {
+        if (mode == 2) {
             // 处于默认白点中心
             return compose(0.0f, 0.0f)
         }
@@ -379,13 +380,13 @@ object ColorBallCalculator {
             return decompose(432.956f, 562.888f)
         }
 
+        if (x <= 0.0f && y <= 0.0f) return compose(0.0f, 0.0f)
+
         return decompose(x, y)
     }
 
     private val rootExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
-    @Volatile
     private var pendingRootState: ColorBallState? = null
-    @Volatile
     private var isRootWorkerRunning = false
 
     /**
@@ -404,27 +405,31 @@ object ColorBallCalculator {
             else -> 4
         }
 
-        var directSuccess = false
-        try {
-            Settings.System.putString(cr, KEY_EYEPROTECT_RGB, state.rgbStr)
-            Settings.System.putFloat(cr, KEY_POINT_X, state.x750)
-            Settings.System.putFloat(cr, KEY_POINT_Y, state.y750)
-            Settings.System.putInt(cr, KEY_BALL_MODE, ballMode)
-            directSuccess = true
+        val directSuccess = try {
+            val rgbWritten = Settings.System.putString(cr, KEY_EYEPROTECT_RGB, state.rgbStr)
+            val xWritten = Settings.System.putFloat(cr, KEY_POINT_X, state.x750)
+            val yWritten = Settings.System.putFloat(cr, KEY_POINT_Y, state.y750)
+            val modeWritten = Settings.System.putInt(cr, KEY_BALL_MODE, ballMode)
+            rgbWritten && xWritten && yWritten && modeWritten
         } catch (_: Throwable) {
-            directSuccess = false
+            false
         }
 
         if (!directSuccess) {
             // 权限后备方案：通过异步队列执行 su，避免阻塞 UI 渲染
-            pendingRootState = state
             synchronized(rootExecutor) {
+                pendingRootState = state
                 if (!isRootWorkerRunning) {
                     isRootWorkerRunning = true
                     rootExecutor.execute {
                         while (true) {
-                            val targetState = pendingRootState ?: break
-                            pendingRootState = null
+                            val targetState = synchronized(rootExecutor) {
+                                val pending = pendingRootState
+                                pendingRootState = null
+                                // 退出与提交共用同一把锁，最后一次拖动不会留在无人处理的队列中。
+                                if (pending == null) isRootWorkerRunning = false
+                                pending
+                            } ?: break
                             try {
                                 val isC = Math.abs(targetState.cct) < 0.005f && Math.abs(targetState.tint) < 0.005f
                                 val isW = Math.abs(targetState.cct - (-0.6681f)) < 0.02f && Math.abs(targetState.tint) < 0.02f
@@ -442,7 +447,6 @@ object ColorBallCalculator {
                                 Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor()
                             } catch (_: Throwable) {}
                         }
-                        isRootWorkerRunning = false
                     }
                 }
             }

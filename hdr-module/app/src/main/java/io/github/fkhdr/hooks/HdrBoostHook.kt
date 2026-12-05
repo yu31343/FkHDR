@@ -229,12 +229,6 @@ object HdrBoostHook {
             steps.append(" aosp[").append(hookAospLocalDisplay(classLoader)).append("]")
             steps.append(" hbm=").append(hookHighBrightnessModeController(classLoader))
             steps.append(" probe=").append(hookRatioProbeOnly(classLoader))
-            // 应用侧「HDR SDR 调光支持」= !Float.isNaN(DisplayInfo.hdrSdrRatio)。
-            // 空闲期系统把比值写成 NaN，于是应用永远看到「不支持」，也永远不会
-            // registerHdrSdrRatioChangedListener —— 功能在应用眼里就是坏的。
-            // 在 DisplayDeviceInfo 重建前按 AOSP 自己的下界语义（比值恒 >= 1）把 NaN 归一成 1.0：
-            // 1.0 = 当前 HDR 与 SDR 同亮度；HDR 一开就被真实比值覆盖。
-            steps.append(" ratioAvail=").append(hookRatioAvailability(classLoader))
         }
         // 注意：hookAospRatioGate(DisplayDeviceConfig.hasSdrToHdrRatioSpline) 已删除。
         // 实机证明它被 ART 内联、完全不生效，且会在 HDR 期间每帧放行 updateDeviceInfoLocked。
@@ -243,6 +237,8 @@ object HdrBoostHook {
         // DisplayInfo 伪装也放通用段：patchDisplayInfo 自带守卫（已含 11/12 就原样返回），
         // 真 HDR 机型不会被改动；缺 HDR 色彩模式的机型（本机）才会被补上。
         steps.append(" forge=").append(hookDisplayInfoForgery(classLoader))
+        // 所有平台都捕获设备供退出恢复使用；只有 AOSP 路径把 NaN 归一成 1.0，让应用能订阅比值。
+        steps.append(" ratioAvail=").append(hookRatioAvailability(classLoader))
         // 系统内部仍以 NaN 表示「比值不可用」，只在信息重建前做应用可见的可用性归一（hookRatioAvailability）。
         steps.append(" dpc=").append(hookDisplayPowerController(classLoader))
         // watcher 无条件运行：GENERIC 状态机、专项链路自愈与降级都在里面。
@@ -273,11 +269,13 @@ object HdrBoostHook {
     // enabled() 在 watcher 里每 400ms 调一次，加 5s 缓存避免反复 read syscall
     @Volatile private var enabledCache = true
     @Volatile private var enabledAt = -5000L
+    @Volatile private var enabledUserId = Int.MIN_VALUE
 
     /** 开关优先级：系统属性 > 模块界面开关（复用原 hdr_ratio_fix 键） */
     private fun enabled(): Boolean {
         val now = android.os.SystemClock.elapsedRealtime()
-        if (now - enabledAt < 5000L) return enabledCache
+        val userId = io.github.fkhdr.Config.settingsUserId()
+        if (userId == enabledUserId && now - enabledAt < 5000L) return enabledCache
         val v = try {
             val p = prop2(PROP_ENABLE, PROP_ENABLE_OLD, "")
             if (p.isNotEmpty()) p != "0" && !p.equals("false", true)
@@ -286,6 +284,7 @@ object HdrBoostHook {
             true
         }
         enabledCache = v
+        enabledUserId = userId
         enabledAt = now
         return v
     }
@@ -712,21 +711,25 @@ object HdrBoostHook {
     }
 
     /** 退出时把厂商驱动的提亮标志位放下；HDR 状态下不做任何写入。 */
-    private fun clearDriverEnhance(selfOrNull: Any?) {
-        val self = selfOrNull ?: return
-        try {
+    private fun clearDriverEnhance(selfOrNull: Any?): Boolean {
+        val self = selfOrNull ?: return false
+        return try {
             XpHelpers.setBooleanField(self, "mEnterWhiteApp", false)
             XpHelpers.setBooleanField(self, "mNeedToEnhanceBrightness", false)
+            true
         } catch (_: Throwable) {
+            false
         }
     }
 
-    private fun callPriv(selfOrNull: Any?, name: String) {
-        val self = selfOrNull ?: return
-        try {
+    private fun callPriv(selfOrNull: Any?, name: String): Boolean {
+        val self = selfOrNull ?: return false
+        return try {
             XpHelpers.callMethod(self, name)
+            true
         } catch (t: Throwable) {
             logEvery("call_" + name, 3000L) { "$TAG: " + name + " failed: " + t }
+            false
         }
     }
 
@@ -1048,6 +1051,8 @@ object HdrBoostHook {
     @Volatile private var aospPeak: Float = 1.0f
     /** 已经证明漏斗在跑（避免每次启动都刷日志） */
     @Volatile private var aospFunnelSeen = false
+    @Volatile private var genericBrightnessApplied = false
+    private val brightnessRestorePending = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private fun hookAospLocalDisplay(classLoader: ClassLoader): String {
         // 捕获 LocalDisplayDevice 实例与 requestDisplayStateLocked 亮度漏斗；
@@ -1117,17 +1122,15 @@ object HdrBoostHook {
             if (args.size < 2) return
             val sdr = args[1] as? Float ?: return
             if (sdr.isNaN() || sdr <= 0f) return
-            // 最后一层兜底：曲线目标没有送达时才按面板上限抬亮度，量纲自适应：
-            //   AOSP 归一化 0..1 → 1.0；ColorOS 绝对 0..2047 → mScreenBrightnessRangeMaximum。
-            //   若上面已有曲线目标（cur 已高于 sdr），下面的 cur > sdr 判断会直接跳过。
             val cur = args[0] as? Float ?: return
-            // onAospRequestState / pushAospBrightness 已算出曲线目标时不要再硬推到面板峰值。
+            // 已有 HDR 目标时保持原值；曲线或量纲不可信时也不能用峰值绕过上游保护。
             if (cur > sdr * 1.001f) return
-            val peak = if (cur > 1.5f) absMaxBrightness() else 1.0f
-            if (peak <= sdr) return
-            args[0] = peak
+            val target = aospBoostTarget(sdr)
+            if (!target.isFinite() || target <= sdr) return
+            args[0] = target
+            genericBrightnessApplied = true
             logEvery("aospboost", 2000L) {
-                "$TAG: aosp boost brightness " + f2(sdr) + " -> " + f2(peak) +
+                "$TAG: aosp boost brightness " + f2(sdr) + " -> " + f2(target) +
                     " (sdr kept " + f2(sdr) + ")"
             }
         }
@@ -1253,6 +1256,7 @@ object HdrBoostHook {
         aospPeak = target
         if (target > sdrEff) {
             a[1] = target
+            genericBrightnessApplied = true
             logEvery("aosppush", 2000L) {
                 "$TAG: aosp push " + f2(sdrEff) + " -> " + f2(target)
             }
@@ -1269,10 +1273,9 @@ object HdrBoostHook {
      */
     private fun pushAospBrightness(boost: Boolean) {
         if (!aospMode) return
-        // 开关关掉后绝不能继续推亮度（这里是自己塞 callArgs[1]，不经过 before-hook 的 enabled 检查）
-        if (!enabled()) return
-        // 曲线已装上：亮度交给 DPC 自己算，避免硬跳变（无 ramp）
-        if (specOn()) return
+        // 禁用和专项链只禁止新提亮；本模块之前施加的 GENERIC 目标仍要恢复。
+        if (boost && (!enabled() || specOn())) return
+        if (!boost && !genericBrightnessApplied) return
         val dev = aospDev
         if (dev == null) {
             logEvery("aospnodev", 5000L) {
@@ -1292,6 +1295,7 @@ object HdrBoostHook {
         // 与被动改写共用 aospBoostTarget()：不再把绝对量纲目标截断成 1.0，
         // 也不在曲线/量纲不可信时硬推亮度，避免 ColorOS 0..2047 设备被压到接近全黑。
         val target = if (boost) aospBoostTarget(sdr) else sdr
+        if (boost && target <= sdr) return
         // 状态必须取设备自己的 mState：随便传一个值会让 runnable 误以为要切换电源状态，
         // 在 DOZE/AOD 下可能把屏幕直接点亮。
         var st = aospState
@@ -1307,8 +1311,15 @@ object HdrBoostHook {
             return
         }
         val root = syncRootOf(dev)
+        val gen = stateGen
+        if (!boost && !brightnessRestorePending.compareAndSet(false, true)) return
         val task = Runnable {
             try {
+                if (gen != stateGen || boost != hdrOn ||
+                    (boost && (!enabled() || specOn())) || (!boost && !genericBrightnessApplied)
+                ) {
+                    return@Runnable
+                }
                 val m = dev.javaClass.declaredMethods.firstOrNull {
                     it.name == "requestDisplayStateLocked" &&
                         it.parameterTypes.size >= 3 &&
@@ -1330,7 +1341,10 @@ object HdrBoostHook {
                 // 系统自己的 handleHdrSdrNitsChanged 都是 synchronized(getSyncRoot())。
                 // 我们不持锁直接调 requestDisplayStateLocked，会和 PhotonicModulator 抢
                 // mState/mBrightnessState，导致 run() 用旧值回写 -> 退出 HDR 时亮度不回落。
-                val exec = {
+                val exec = apply@{
+                    if (gen != stateGen || boost != hdrOn || (boost && (!enabled() || specOn()))) {
+                        return@apply
+                    }
                     val runnable = m.invoke(dev, *callArgs) as? Runnable
                     if (runnable == null) {
                         // 没有产生 Runnable = 系统认为没变化，说明上一次已经推到位
@@ -1344,6 +1358,8 @@ object HdrBoostHook {
                                 " sdr=" + f2(sdr) + " state=" + st
                         }
                     }
+                    genericBrightnessApplied = boost
+                    if (!boost) restoreDisabledRatio()
                 }
                 if (root != null) {
                     synchronized(root) { exec() }
@@ -1354,10 +1370,13 @@ object HdrBoostHook {
                 }
             } catch (t: Throwable) {
                 logEvery("aosppushfail", 3000L) { "$TAG: aosp push failed: " + t }
+            } finally {
+                if (!boost) brightnessRestorePending.set(false)
             }
         }
         val h = dpcHandler
         if (h == null) {
+            if (!boost) brightnessRestorePending.set(false)
             // 在 watcher 线程直接跑 updatePowerState/requestDisplayStateLocked 会破坏 DPC 状态
             logEvery("nohandler", 30000L) {
                 "$TAG: DPC handler missing, refuse to push brightness off-thread"
@@ -1365,8 +1384,9 @@ object HdrBoostHook {
             return
         }
         try {
-            h.post(task)
+            if (!h.post(task) && !boost) brightnessRestorePending.set(false)
         } catch (t: Throwable) {
+            if (!boost) brightnessRestorePending.set(false)
             logEvery("postfail", 30000L) { "$TAG: post to DPC handler failed: " + t }
         }
     }
@@ -1510,8 +1530,8 @@ object HdrBoostHook {
      * GENERIC 兜底：把有效比值写进 LocalDisplayDevice，保留 AOSP 的 NaN 语义。
      * 只在拿到 DisplayAdapter 的 SyncRoot 且字段存在时写；拿不到锁就让系统原路径继续。
      */
-    private fun forceHdrSdrRatio(dev: Any?, ratio: Float): Boolean {
-        if (!enabled()) return false
+    private fun forceHdrSdrRatio(dev: Any?, ratio: Float, restoring: Boolean = false): Boolean {
+        if (!enabled() && !(restoring && ratio == 1f)) return false
         try {
             val d = dev ?: run {
                 logEvery("rationodev", 10000L) { "$TAG: force ratio skipped: no LocalDisplayDevice" }
@@ -2009,7 +2029,7 @@ object HdrBoostHook {
     }
 
     /**
-     * 让应用侧「HDR SDR 调光支持」变成可用状态。
+     * 捕获各平台的设备实例；AOSP 路径同时让应用侧「HDR SDR 调光支持」可用。
      *
      * android.view.Display#isHdrSdrRatioAvailable() 的实现就是
      *     return !Float.isNaN(mDisplayInfo.hdrSdrRatio);
@@ -2032,6 +2052,7 @@ object HdrBoostHook {
                     // 先缓存设备实例：ColorOS 走的是厂商私有驱动，hookAospLocalDisplay
                     // 那条捕获路径不会执行，退场时就没有对象可写比值。
                     if (aospDev !== dev) aospDev = dev
+                    if (!aospMode) return
                     if (findFieldUp(dev.javaClass, "mCurrentHdrSdrRatio") == null) return
                     val cur = XpHelpers.getFloatField(dev, "mCurrentHdrSdrRatio")
                     if (!cur.isNaN()) return
@@ -2414,6 +2435,7 @@ object HdrBoostHook {
     // 我们改为运行时等效：HDR 期间直接置 mIsHdrLayerPresent=true 并触发 updateHbmMode()。
     // 只在 AOSP 通路生效；ColorOS 有自己的原生驱动，不重复干预。
     @Volatile private var hbmCtl: Any? = null
+    @Volatile private var hbmForced = false
 
     private fun hbmEnabled(): Boolean = prop2(PROP_HBM, PROP_HBM_OLD, "1") != "0"
 
@@ -2435,15 +2457,16 @@ object HdrBoostHook {
 
     /** HDR 翻转时强制/恢复 HBM。失败只打日志，不影响主链路。 */
     private fun applyHbm(boost: Boolean) {
-        if (!aospMode || !enabled() || !hbmEnabled()) return
-        // 专项链路：HBM 由系统自己的 SurfaceControlHdrLayerInfoListener 决定，模块不介入
-        if (specOn()) return
+        if (!aospMode) return
+        if (boost && (!enabled() || !hbmEnabled() || specOn())) return
+        if (!boost && !hbmForced) return
         val c = hbmCtl ?: run {
             logEvery("hbmnoctl", 10000L) { "$TAG: HBM skipped: controller not captured" }
             return
         }
         try {
             XpHelpers.setBooleanField(c, "mIsHdrLayerPresent", boost)
+            if (boost) hbmForced = true
             try {
                 // 目标 HDR/SDR 比：决定 getHdrBrightnessValue() 的 headroom
                 XpHelpers.setFloatField(
@@ -2452,6 +2475,7 @@ object HdrBoostHook {
             } catch (_: Throwable) {
             }
             XpHelpers.callMethod(c, "updateHbmMode")
+            if (!boost) hbmForced = false
             val mode = try {
                 XpHelpers.getIntField(c, "mHbmMode")
             } catch (_: Throwable) {
@@ -2537,7 +2561,6 @@ object HdrBoostHook {
         val cls = XpHelpers.findClass("com.android.server.media.MediaSessionStack", classLoader)
         val hook = object : XpHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
-                if (!enabled() || !videoEnabled()) return
                 val rec = param.args.getOrNull(0) ?: return
                 noteSession(rec)
             }
@@ -2546,7 +2569,6 @@ object HdrBoostHook {
         n += hookAll(cls, "addSession", object : XpHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 recheckNow()
-                if (!enabled() || !videoEnabled()) return
                 noteSession(param.args.getOrNull(0) ?: return)
             }
         })
@@ -2562,7 +2584,6 @@ object HdrBoostHook {
         })
         n += hookAll(cls, "joinSession2Stack", object : XpHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
-                if (!enabled() || !videoEnabled()) return
                 noteSession(param.args.getOrNull(0) ?: return)
             }
         })
@@ -2852,17 +2873,92 @@ object HdrBoostHook {
         }
     }
 
+    @Volatile private var watcherDisabled = false
+    @Volatile private var nativeRestorePending = false
+    @Volatile private var nativeRestoreDriver: Any? = null
+    @Volatile private var disabledRatioRestorePending = false
+    @Volatile private var disabledRatioRestoreUntil = 0L
+    private val nativeRestoreQueued = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun restoreDisabledRatio() {
+        if (!disabledRatioRestorePending || hdrOn || genericBrightnessApplied ||
+            hbmForced || nativeRestorePending
+        ) return
+        // 厂商已排队的物理更新不受 stateGen 管理，清理完成后仍可能迟到写回高比值。
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (disabledRatioRestoreUntil == 0L) disabledRatioRestoreUntil = now + 5000L
+        val ratio = currentHdrSdrRatio()
+        if (ratio.isFinite() && ratio > 1.05f && !forceHdrSdrRatio(aospDev, 1f, restoring = true)) return
+        if (now >= disabledRatioRestoreUntil) {
+            disabledRatioRestorePending = false
+            disabledRatioRestoreUntil = 0L
+        }
+    }
+
+    private fun restoreDisabledOutputs() {
+        if (hdrOn) return
+        applyHbm(false)
+        pushAospBrightness(false)
+        if (nativeRestorePending) {
+            val controller = dpc
+            val handler = dpcHandler
+            if (controller != null && handler != null && nativeRestoreQueued.compareAndSet(false, true)) {
+                val gen = stateGen
+                val driver = nativeRestoreDriver
+                try {
+                    val posted = handler.post {
+                        try {
+                            if (gen != stateGen || hdrOn) return@post
+                            if (driver != null) {
+                                val cleared = clearDriverEnhance(driver)
+                                val exited = callPriv(driver, "exitEnhanceBrightness")
+                                if (!cleared || !exited) return@post
+                            }
+                            XpHelpers.callMethod(controller, "updatePowerState")
+                            nativeRestorePending = false
+                            nativeRestoreDriver = null
+                            restoreDisabledRatio()
+                        } catch (t: Throwable) {
+                            logEvery("restoreNative", 5000L) { "$TAG: native restore failed: " + t }
+                        } finally {
+                            nativeRestoreQueued.set(false)
+                        }
+                    }
+                    if (!posted) nativeRestoreQueued.set(false)
+                } catch (t: Throwable) {
+                    nativeRestoreQueued.set(false)
+                    logEvery("restoreNativePost", 5000L) { "$TAG: native restore post failed: " + t }
+                }
+            }
+        }
+        restoreDisabledRatio()
+    }
+
     // ── 状态机 ──────────────────────────────────────────────
     private fun startWatcher() {
         Thread {
             while (true) {
                 try {
                     if (!enabled()) {
+                        if (!watcherDisabled) {
+                            watcherDisabled = true
+                            ++stateGen
+                            val driver = hdrEnhance.takeIf { hdrOn && !aospMode && nativeDriver }
+                            val nativeOwned = driver != null || (hdrOn && !aospMode && publishedNit.isFinite())
+                            if (nativeOwned) {
+                                nativeRestorePending = true
+                                if (driver != null) nativeRestoreDriver = driver
+                            }
+                            if (genericBrightnessApplied || hbmForced || nativeOwned) {
+                                disabledRatioRestorePending = true
+                                disabledRatioRestoreUntil = 0L
+                            }
+                            hdrMetaCache = null
+                            hdrMetaAt = 0L
+                            hdrQueryAt = 0L
+                        }
                         trailHandler.removeCallbacks(trailRunnable)
                         pendingRatio.set(null)
-                        SdrDimmer.update(false, 1.0f, collectSdrWindows())
-                        hdrWindows.clear()
-                        playingPkgs.clear()
                         if (hdrOn) hdrOn = false
                         gateUntil = 0L
                         specFallback = false
@@ -2871,7 +2967,11 @@ object HdrBoostHook {
                         lastForcedRatio = Float.NaN
                         publishedNit = Float.NaN
                         publishedNitAt = 0L
+                        restoreDisabledOutputs()
+                        SdrDimmer.update(false, 1.0f, collectSdrWindows())
                     } else {
+                        watcherDisabled = false
+                        if (!hdrOn) restoreDisabledOutputs()
                         syncRatioCap()
                         refreshSpecificMode()
                         val nowTail = android.os.SystemClock.elapsedRealtime()
@@ -2905,6 +3005,9 @@ object HdrBoostHook {
                             val cur = currentHdrSdrRatio()
                             if (cur.isNaN() || cur <= 1.05f) {
                                 specFallback = true
+                                requestPowerUpdate()
+                                pushAospBrightness(true)
+                                applyHbm(true)
                                 Xp.log(
                                     "$TAG: specific chain ineffective after 2s (ratio=" +
                                         f2(cur) + ") -> fallback to GENERIC for this session"
@@ -2947,6 +3050,7 @@ object HdrBoostHook {
                             raw
                         }
                         if (want != hdrOn) {
+                            val restoreGeneric = !want && (genericBrightnessApplied || hbmForced)
                             hdrOn = want
                             if (!want) {
                                 gateUntil = nowMs + 5000L
@@ -2955,12 +3059,14 @@ object HdrBoostHook {
                                 publishedNit = Float.NaN
                                 publishedNitAt = 0L
                             } else {
+                                disabledRatioRestorePending = false
+                                disabledRatioRestoreUntil = 0L
                                 lastForcedRatio = Float.NaN
                                 hdrOnSince = nowMs
                             }
                             val gen = ++stateGen
                             val d = hdrEnhance
-                            if (!specOn()) {
+                            if (!specOn() || restoreGeneric) {
                                 // 退出时先放下厂商的提亮标志位，再走它自己的 checkIsPlayingHDR；
                                 // 否则 exitEnhanceBrightness() 之后后处理仍按旧标志继续提亮。
                                 if (!want) clearDriverEnhance(d)

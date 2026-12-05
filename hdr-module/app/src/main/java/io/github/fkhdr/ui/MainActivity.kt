@@ -14,6 +14,7 @@ import android.widget.Switch
 import android.widget.TextView
 import io.github.fkhdr.Config
 import io.github.fkhdr.R
+import java.util.Locale
 
 /**
  * FkHDR 主界面。
@@ -177,7 +178,7 @@ class MainActivity : Activity() {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                     val v = Config.MIN_RATIO_MAX + progress / 2f
-                    capValue.text = String.format("%.1f", v)
+                    capValue.text = String.format(Locale.getDefault(), "%.1f", v)
                     if (fromUser) pendingCapValue = v
                 }
 
@@ -190,7 +191,7 @@ class MainActivity : Activity() {
                 }
             })
         }
-        capValue.text = String.format("%.1f", Config.getRatioMax())
+        capValue.text = String.format(Locale.getDefault(), "%.1f", Config.getRatioMax())
         capCard.addView(capSeek.withTop(dp(4)))
         capCard.addView(
             text(

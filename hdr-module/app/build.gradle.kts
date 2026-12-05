@@ -13,7 +13,7 @@ android {
 
     defaultConfig {
         applicationId = "io.github.benbaobaoshigemi.fkhdr"
-        minSdk = 26
+        minSdk = 31
         targetSdk = 34
         versionCode = 35
         versionName = "1.8.1"
