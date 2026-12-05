@@ -3,18 +3,25 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Framework](https://img.shields.io/badge/LSPosed-libxposed%20API%20102-blue.svg)](https://github.com/LSPosed/LSPosed)
 
-ColorOS / HyperOS 的显示栈在播放 HDR 内容时不一定提亮面板，也不一定把真实的 HDR/SDR 比值发布给应用。表现就是「HDR 视频看着没比 SDR 亮」「验收工具显示 ❌ 或比率恒为 1.0」。FkHDR 是一个 LSPosed 模块，把断掉的环节接回去：能走厂商原生提亮链就走原生链，走不通时用 AOSP 的比率链路兜底。
+ColorOS / HyperOS 的显示栈在播放 HDR 内容时不一定提亮面板，也不一定把真实的 HDR/SDR 比值发布给应用。表现就是「HDR 视频看着没比 SDR 亮」「验收工具显示 ❌ 或比率恒为 1.0」。FkHDR 是一个 LSPosed 模块，优先使用可用的厂商原生提亮链，失配时尝试 AOSP 通用链路；实际效果取决于系统接口与面板能力。
 
 > 当前版本 **v1.8.1 / versionCode 35**，模块框架 **libxposed API 102**（LSPosed 2.x）。
+> 最低支持 **Android 12（API 31）**；主模块、历史模块和探针播放器统一使用此下限，不再维护更低版本兼容分支。
 > 实现细节：[hdr-module/README.md](hdr-module/README.md)　AOSP 逐条对照：[docs/aosp-alignment.md](docs/aosp-alignment.md)
 
 ## 功能
 
-- **面板提亮**：HDR 内容出现时把面板 nit 顶到上限，退出 HDR 时按系统自己的 DPC 动画回落。
-- **比值发布**：把真实 `hdrSdrRatio` 发布给应用侧（`Display.getHdrSdrRatio()`、`Display.HdrSdrRatioListener`），退出后回落到 `1.0`。
-- **SDR 压暗**：按同一比值压暗 SDR 图层，让 HDR 部分和 SDR 部分亮度一致（过渡走 220ms 斜坡，不是硬切）。
-- **平台无关兜底**：ColorOS 的 feature 开关、应用白名单、私有字段全部失配时自动退到 AOSP 兜底链路。
+- **面板提亮**：在曲线、亮度量纲与接口可用时计算受面板和用户上限约束的目标，退出后恢复本模块接管的状态。
+- **比值发布**：在系统比值链路可用时发布 `hdrSdrRatio`；应用侧公开的 `Display.getHdrSdrRatio()` / `registerHdrSdrRatioChangedListener()` 需要 API 34 及以上，并需检查比值是否可用。
+- **SDR 压暗**：ColorOS 路径按观测比值给 SDR 窗口施加颜色矩阵，目标是维持 SDR 参考亮度、给 HDR 高光留出余量；可见覆盖范围受合成方式限制。
+- **运行时兜底**：专项链失配时尝试 GENERIC 链路；缺少可信曲线、字段或同步锁时跳过相应写入，保留系统行为。兜底已安装不代表每台设备都能提亮。
 - **不碰危险状态位**：不写 `mSupportUltraHDR` / `mForceSurfaceControl`，也不改面板背光通路 —— 这两条都会让屏幕点不亮（见 [docs/aosp-alignment.md](docs/aosp-alignment.md)）。
+
+## 兼容范围
+
+主模块、历史模块和探针播放器均以 **Android 12（API 31）** 为最低系统版本。受 API 等级、ROM 私有接口和硬件限制，支持范围内的设备也可能只有部分功能可用：Android 12/12L/13 没有 API 34 新增的公开 HDR/SDR 比值接口；Android 13 起的系统 SDR 调光仍依赖 HWC/HAL 与设备实现。系统调光与模块的窗口颜色矩阵是两条路径，不能用一个「支持 HDR」标志代替逐项验证。
+
+详细版本表、功能前提与官方依据见 [API 等级与功能差异](hdr-module/README.md#api-compatibility)。
 
 ## 目录
 
@@ -31,7 +38,7 @@ ColorOS / HyperOS 的显示栈在播放 HDR 内容时不一定提亮面板，也
 1. 装 LSPosed 2.x（libxposed API 102）。
 2. `adb install -r fkhdr-v1.8.1.apk`，在 LSPosed 里启用 FkHDR，重启 `system_server` 或整机。
 3. 作用域已经静态写在 APK 里（`system` + `com.android.providers.settings`），不用手动勾选。
-4. 验证：播放 HDR 视频/图片时 `adb shell dumpsys display | grep -i hdrSdrRatio` 应该是真实比值（如 `5.000007`），停止播放后 2 秒内回到 `1.0`。
+4. 验证：按该 ROM 可观测的日志与显示状态，核对 HDR 识别、提亮和退出恢复。在提供比值的设备上可用 `adb shell dumpsys display | grep -i hdrSdrRatio` 辅助检查；API 34+ 应用还可使用公开接口。缺少该字段或比值不可用，不能单独作为模块失败的判据；历史样机的「2 秒回落」也不是所有设备的时限承诺。
 
 > **安装坑**：`adb install -r` 之后 LSPosed 记录的 `apkPath` 可能失效，模块会被静默跳过，日志里是 `Failed to parse package archive .../base.apk`。此时在 LSPosed 里 disable/enable 一次，让它重写路径。
 
@@ -55,18 +62,20 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties   # 或用你自己的 SDK 路�
 
 ## 验收状态
 
-最近一次完整实机验收是 **v1.7.6**，v1.8.0 在同一台平板上复验 SDR 压暗：
+最近一次完整实机验收是 **v1.7.6**，v1.8.0 在同一台平板上复验 SDR 压暗。下表是指定版本、设备与 ROM 的历史样本，**不代表本轮源码或 Android 12 已完成真机验收**：
 
 | 设备 | 系统 | 结果 |
 |---|---|---|
 | Redmi 22041216C | Android 15 / HyperOS | 专项链（spline + 比值接管）自算，验收 App 比率 4.37、面板提亮 ✔ |
 | 一加平板 Pro OPD2404 | Android 16 / ColorOS | 原生驱动提亮 + GENERIC 兜底，比率 8.51210、逻辑峰值 1728 cd/m²；关掉 HDR 后 2 秒回落 `1.0`；SDR 压暗系数 0.2 覆盖 17 个窗口并复位 |
 
+本轮修复已通过 60 项宿主回归；调整系统下限后另行通过 API 31/36 加载边界检查、三个 APK 的构建与 Lint（0 错误，仍有警告），并核对打包后的最低 API 均为 31。宿主检查的覆盖范围见 [tests/README.md](tests/README.md)，不能替代面板、HWC 与 ROM 的真机验证。
+
 ## 已知边界
 
-- **只对 GPU 合成（CLIENT）的图层压暗**。SurfaceFlinger 的 `colorTransform` 只在 CLIENT 合成时由 GPU 执行，DEVICE 合成的不透明应用窗口、输入法、系统 UI 不会被压暗。让面板级压暗走 HWC 的 `DisplayBrightnessCommand` 在本机不可行（`mForceSurfaceControl` 为 false、dump 里 `displayBrightness=nullopt`），而强制全局 GPU 合成违背「不引入较高性能开销」的目标，所以不做。详见 [docs/aosp-alignment.md §4.11](docs/aosp-alignment.md)。
-- 压暗只覆盖登记在 `mWindowMap` 的窗口；'SurfaceView 子图层按设计不压（视频本身要亮），全屏游戏 Surface 的观感未单独验证。
-- Android 16 上 `sdrToHdrRatioSpline` 缺失，专项链在 Android 16 未验证，只能走 GENERIC 兜底。
+- **记录中的一加平板 Pro / Android 16 / ColorOS 样机只对 CLIENT 合成图层产生可见压暗**；DEVICE 合成的不透明应用窗口、输入法、系统 UI 不变暗。该机 HWC 的 `DisplayBrightnessCommand` 路径不可用（dump 里 `displayBrightness=nullopt`）；模块不强制全局 GPU 合成。其它设备需检查各自的合成实现，不能把这个样本推广为所有 HWC 的行为。详见 [docs/aosp-alignment.md §4.11](docs/aosp-alignment.md)。
+- 压暗只覆盖登记在 `mWindowMap` 的窗口；SurfaceView 子图层按设计不压（视频本身要亮），全屏游戏 Surface 的观感未单独验证。
+- 记录中的 Android 16 / ColorOS 平板缺少 `sdrToHdrRatioSpline`，该样机未验证专项链，使用 OEM 原生驱动与 GENERIC；不能据此断言所有 Android 16 设备都缺少该字段。
 - 面板本身没有 HDR color mode 的机型，天生是「tone-map 到 SDR 容器 + 面板提亮」，不是真正的 HDR 输出链路 —— 这是硬件限制，不是模块能补的。
 - 其它 ROM、多显示器实例隔离、仪器化测试都还没做。
 
