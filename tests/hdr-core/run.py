@@ -36,6 +36,15 @@ CASES = (
     "disabled_late_native_ratio",
     "disabled_media_lifecycle",
     "disabled_window_lifecycle",
+    "coloros_cap_live",
+    "coloros_cap_nan",
+    "coloros_cap_disabled_queue",
+    "coloros_cap_stale_queue",
+    "coloros_cap_hdr_exit_queue",
+    "coloros_cap_missing_handler",
+    "coloros_cap_clamp_slew",
+    "coloros_cap_fallback_slew",
+    "coloros_cap_curve_limit",
 )
 
 

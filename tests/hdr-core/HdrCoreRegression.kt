@@ -31,6 +31,13 @@ class Curve {
     fun getBacklightFromNits(value: Float): Float = value / 1000f
     fun getBrightnessFromBacklight(value: Float): Float = value
 }
+class RatioCurve {
+    fun getHdrBrightnessFromSdr(value: Float, maximumRatio: Float): Float = value * 4f
+}
+class NitModel {
+    fun getValueByCurve(kind: String, value: Float): Float = if (kind == "nits") value / 1000f else value * 1000f
+}
+class CurvePostManager { @JvmField val mBrightnessModel = NitModel() }
 
 class Hbm {
     @JvmField var mIsHdrLayerPresent = false
@@ -57,9 +64,9 @@ class Wms(hdr: Boolean) {
     @JvmField val mRoot = Root(hdr)
     @JvmField val mWindowMap = emptyMap<Any, Any>()
 }
-class Dpc {
+class Dpc(private val onUpdate: (() -> Unit)? = null) {
     @JvmField var calls = 0
-    fun updatePowerState() { calls++ }
+    fun updatePowerState() { calls++; onUpdate?.invoke() }
 }
 class Dev {
     @JvmField var mCurrentHdrSdrRatio = 1f
@@ -96,6 +103,13 @@ class NativeHdr {
 class PostManager {
     fun convertNitToBrightness(builder: Any) {}
     fun postProcessing(builder: Any) {}
+}
+class NitBuilder(private var nit: Float, private var sdrNit: Float) {
+    fun getNit(): Float = nit
+    fun getSdrNit(): Float = sdrNit
+    fun setNit(value: Float) { nit = value }
+    fun setSdrNit(value: Float) { sdrNit = value }
+    fun setHasEdrProcessed() {}
 }
 class Features {
     fun hasFeature(name: String): Boolean = false
@@ -304,24 +318,31 @@ private fun disabledMediaLifecycle() {
     val playing = get("playingPkgs") as Map<String, Long>
     check(playing.containsKey("regression.first"))
     disable()
-    startWatcher()
-    awaitDisabled()
-    check(playing.containsKey("regression.first")) { "Disabling forgot a still-playing media session" }
-    val second = Session("regression.test")
-    Xp.invokeAfter(MediaStack::class.java, "addSession", stack, second)
-    check(playing.containsKey("regression.test")) { "Media starting while disabled was ignored" }
-    first.mPlaybackState = 2
-    Xp.invokeAfter(MediaStack::class.java, "onPlaybackStateChanged", stack, first)
-    check(!playing.containsKey("regression.first")) { "Paused media remained active while disabled" }
-    Config.enabled = true
-    Config.userId = 0
-    set("wms", Wms(false))
-    (get("recheckPending") as java.util.concurrent.atomic.AtomicBoolean).set(false)
-    set("hdrMetaCache", true)
-    set("hdrMetaAt", SystemClock.elapsedRealtime())
-    check(call("videoPlaying") == true) { "Re-enabling lost ongoing HDR media" }
-    Xp.invokeAfter(MediaStack::class.java, "removeSession", stack, second)
-    check(!playing.containsKey("regression.test"))
+    // 后续 tick 停在循环尾，避免 SF 空桩覆盖本例显式注入的 HDR 证据。
+    val watcherLock = get("watcherLock") as java.util.concurrent.locks.ReentrantLock
+    watcherLock.lock()
+    try {
+        startWatcher()
+        awaitDisabled()
+        check(playing.containsKey("regression.first")) { "Disabling forgot a still-playing media session" }
+        val second = Session("regression.test")
+        Xp.invokeAfter(MediaStack::class.java, "addSession", stack, second)
+        check(playing.containsKey("regression.test")) { "Media starting while disabled was ignored" }
+        first.mPlaybackState = 2
+        Xp.invokeAfter(MediaStack::class.java, "onPlaybackStateChanged", stack, first)
+        check(!playing.containsKey("regression.first")) { "Paused media remained active while disabled" }
+        Config.enabled = true
+        Config.userId = 0
+        set("wms", Wms(false))
+        (get("recheckPending") as java.util.concurrent.atomic.AtomicBoolean).set(false)
+        set("hdrMetaCache", true)
+        set("hdrMetaAt", SystemClock.elapsedRealtime())
+        check(call("videoPlaying") == true) { "Re-enabling lost ongoing HDR media" }
+        Xp.invokeAfter(MediaStack::class.java, "removeSession", stack, second)
+        check(!playing.containsKey("regression.test"))
+    } finally {
+        watcherLock.unlock()
+    }
 }
 
 private fun disabledWindowLifecycle() {
@@ -504,6 +525,100 @@ private fun enabledUserChange() {
     check(call("enabled") == false) { "Enabled cache leaked across foreground users" }
 }
 
+private fun colorosCapLive(variant: String) {
+    val sdrNit = 99.399094f
+    var physicalNit = sdrNit * 5f
+    val dev = Dev().also { it.mCurrentHdrSdrRatio = if (variant == "nan") Float.NaN else 5f }
+    val manager = PostManager()
+    XpHelpers.classes["com.android.server.display.feature.postprocess.OplusBrightnessPostProcessingManager"] =
+        PostManager::class.java
+    check((call("hookPostProcessBoost", HdrBoostHook::class.java.classLoader) as Int) > 0)
+    val dpc = Dpc {
+        val builder = NitBuilder(846.09f, sdrNit)
+        Xp.invokeBefore(PostManager::class.java, "convertNitToBrightness", manager, builder)
+        physicalNit = builder.getNit()
+        dev.mCurrentHdrSdrRatio = physicalNit / sdrNit
+    }
+    set("aospMode", false)
+    set("aospDev", dev)
+    set("dpc", dpc)
+    set("dpcHandler", if (variant == "missing_handler") null else Handler())
+    set("publishedNit", physicalNit)
+    set("publishedNitAt", SystemClock.elapsedRealtime() - 200L)
+    set("capApplied", 5f)
+    Config.ratioMax = 2f
+    set("capAt", -1000L)
+    call("syncRatioCap")
+    check(dpc.calls == 0) { "Cap update recomputed brightness outside the DPC handler" }
+    check(if (variant == "nan") dev.mCurrentHdrSdrRatio.isNaN() else dev.mCurrentHdrSdrRatio == 5f) {
+        "Cap update published a ratio before physical brightness changed"
+    }
+    if (variant == "missing_handler") {
+        check(Handler.pendingCount() == 0)
+        set("dpcHandler", Handler())
+        call("syncRatioCap")
+    }
+    check(Handler.pendingCount() > 0) { "Live ColorOS cap did not queue a physical brightness recomputation" }
+    when (variant) {
+        "disabled" -> disable(false)
+        "stale" -> set("stateGen", (get("stateGen") as Long) + 1L)
+        "hdr_exit" -> set("hdrOn", false)
+    }
+    Handler.runImmediate()
+    if (variant in setOf("disabled", "stale", "hdr_exit")) {
+        check(dpc.calls == 0 && physicalNit == sdrNit * 5f) {
+            "A stale or disabled live-cap task changed physical brightness"
+        }
+        return
+    }
+    check(dpc.calls > 0 && physicalNit / sdrNit <= 2.001f) {
+        "Lowering the live ColorOS cap retained physical brightness above the new cap"
+    }
+    check(kotlin.math.abs(dev.mCurrentHdrSdrRatio - physicalNit / sdrNit) < 0.001f)
+    val lowerNit = physicalNit
+    Config.ratioMax = 5f
+    set("capAt", -1000L)
+    set("publishedNitAt", SystemClock.elapsedRealtime() - 200L)
+    call("syncRatioCap")
+    check(physicalNit == lowerNit && dev.mCurrentHdrSdrRatio <= 2.001f)
+    Handler.runImmediate()
+    check(physicalNit > lowerNit && physicalNit / sdrNit <= 5.001f) {
+        "Raising the live ColorOS cap did not recompute the allowed physical target"
+    }
+    check(kotlin.math.abs(dev.mCurrentHdrSdrRatio - physicalNit / sdrNit) < 0.001f)
+}
+
+private fun colorosCapClampSlew(native: Boolean) {
+    val sdrNit = 99.399094f
+    Config.ratioMax = 2f
+    set("capCache", 2f)
+    set("aospMode", false)
+    set("publishedNit", sdrNit * 5f)
+    set("publishedNitAt", SystemClock.elapsedRealtime() - 200L)
+    set("panelMaxNit", 846.09f)
+    val builder = NitBuilder(if (native) 846.09f else sdrNit, sdrNit)
+    check(call("boost", PostManager(), builder) == true)
+    check(builder.getNit() / sdrNit <= 2.001f) {
+        "Nit smoothing crossed the new physical cap during a downward update"
+    }
+}
+
+private fun colorosCapCurveLimit() {
+    val sdrNit = 99.399094f
+    Config.ratioMax = 2f
+    set("capCache", 2f)
+    set("aospMode", false)
+    set("displayConfig", RatioCurve())
+    set("hasRatioSpline", true)
+    set("panelMaxNit", 846.09f)
+    set("publishedNitAt", SystemClock.elapsedRealtime())
+    val builder = NitBuilder(sdrNit, sdrNit)
+    check(call("boost", CurvePostManager(), builder) == true)
+    check(builder.getNit() / sdrNit <= 2.001f) {
+        "A finite panel curve bypassed the lower app cap"
+    }
+}
+
 fun main(args: Array<String>) {
     setup()
     when (val name = args.single()) {
@@ -528,6 +643,15 @@ fun main(args: Array<String>) {
         "disabled_late_native_ratio" -> disabledLateRatio(true)
         "disabled_media_lifecycle" -> disabledMediaLifecycle()
         "disabled_window_lifecycle" -> disabledWindowLifecycle()
+        "coloros_cap_live" -> colorosCapLive("live")
+        "coloros_cap_nan" -> colorosCapLive("nan")
+        "coloros_cap_disabled_queue" -> colorosCapLive("disabled")
+        "coloros_cap_stale_queue" -> colorosCapLive("stale")
+        "coloros_cap_hdr_exit_queue" -> colorosCapLive("hdr_exit")
+        "coloros_cap_missing_handler" -> colorosCapLive("missing_handler")
+        "coloros_cap_clamp_slew" -> colorosCapClampSlew(true)
+        "coloros_cap_fallback_slew" -> colorosCapClampSlew(false)
+        "coloros_cap_curve_limit" -> colorosCapCurveLimit()
         else -> error("Unknown case $name")
     }
     println("PASS ${args.single()}")

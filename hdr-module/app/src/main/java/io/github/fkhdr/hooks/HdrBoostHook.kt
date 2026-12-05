@@ -836,25 +836,37 @@ object HdrBoostHook {
     }
 
     /** 让 DisplayPowerController 在自己的 handler 线程上重算一次亮度 */
-    private fun requestPowerUpdate() {
-        if (!enabled()) return
+    private fun requestPowerUpdate(hdrGeneration: Long? = null): Boolean {
+        if (!enabled()) return false
         val d = dpc
         if (d == null) {
             logEvery("nodpc", 5000L) { "$TAG: no DPC instance, cannot request power update" }
-            return
+            return false
         }
         val run = Runnable {
+            if (hdrGeneration != null &&
+                (hdrGeneration != stateGen || !hdrOn || !enabled())
+            ) return@Runnable
             try {
                 XpHelpers.callMethod(d, "updatePowerState")
             } catch (t: Throwable) {
                 logEvery("updfail", 5000L) { "$TAG: updatePowerState failed: " + t }
             }
         }
-        try {
+        return try {
             val h = dpcHandler
-            if (h != null) h.post(run) else run.run()
+            if (h != null) {
+                h.post(run)
+            } else if (hdrGeneration == null) {
+                run.run()
+                true
+            } else {
+                logEvery("capnohandler", 5000L) { "$TAG: live cap deferred: DPC handler not captured" }
+                false
+            }
         } catch (t: Throwable) {
             logEvery("updfail2", 5000L) { "$TAG: post update failed: " + t }
+            false
         }
     }
 
@@ -923,17 +935,17 @@ object HdrBoostHook {
      * 目标差小于 0.5% 时直接对齐，避免长尾；首次发布以 baseline（sdrNit）为起点，
      * 所以 HDR 打开时是从「不提亮」顺着斜坡爬上去，而不是一步到位。
      */
-    private fun publishNit(builder: Any, target: Float, baseline: Float): Float {
+    private fun publishNit(builder: Any, target: Float, baseline: Float, ceiling: Float = Float.POSITIVE_INFINITY): Float {
         val now = android.os.SystemClock.uptimeMillis()
         val dt = if (publishedNitAt == 0L) 16L else (now - publishedNitAt).coerceIn(0L, 200L)
         publishedNitAt = now
         val cur = if (publishedNit.isNaN()) baseline else publishedNit
         val diff = target - cur
-        val next = if (dt <= 0L || Math.abs(diff) <= Math.max(0.5f, Math.abs(target) * 0.005f)) {
+        val next = minOf(ceiling, if (dt <= 0L || Math.abs(diff) <= Math.max(0.5f, Math.abs(target) * 0.005f)) {
             target
         } else {
             cur + diff * (1f - Math.exp((-dt / nitSlewTauMs).toDouble()).toFloat())
-        }
+        })
         publishedNit = next
         XpHelpers.callMethod(builder, "setNit", next)
         return next
@@ -967,7 +979,7 @@ object HdrBoostHook {
                 val cur = base / sdr
                 if (cap >= 1f && cur > cap + 0.01f) {
                     val clamped = sdr * cap
-                    val out = publishNit(builder, clamped, sdr)
+                    val out = publishNit(builder, clamped, sdr, ceiling = clamped)
                     logEvery("clamphalt", 2000L) {
                         "$TAG: hdr nit clamped " + f2(base) + " -> " + f2(clamped) +
                             " (published " + f2(out) + ", ratio " + f2(cur) + " -> cap " + f2(cap) + ")"
@@ -1000,7 +1012,7 @@ object HdrBoostHook {
                     "$TAG: panel ratio curve unavailable, using app cap=" + f2(ratioCap())
                 }
             }
-            val curve = if (cap >= 1e6f) ratioCap() else cap
+            val curve = minOf(cap, ratioCap())
             val target = minOf(maxNit, base * curve)
             if (target <= base * RATIO_DONE) {
                 logEvery("noboost", 5000L) {
@@ -1010,7 +1022,7 @@ object HdrBoostHook {
             }
             XpHelpers.callMethod(builder, "setHasEdrProcessed")
             XpHelpers.callMethod(builder, "setSdrNit", base)
-            publishNit(builder, target, base)
+            publishNit(builder, target, base, ceiling = target)
             try {
                 XpHelpers.callMethod(builder, "setReason", "FkHDR:HdrFix")
             } catch (_: Throwable) {
@@ -1773,8 +1785,8 @@ object HdrBoostHook {
      *
      * 上限有两个落点，都必须跟着变：
      *   ① 已装进 DisplayDeviceConfig 的曲线端点 y=[cap, 1.0] —— 不重装，系统仍按旧端点算 HDR 亮度；
-     *   ② 当前 HDR 会话已经发布出去的比值 —— 只有 handleHdrSdrNitsChanged 下一次被调用才会重算，
-     *      中间这段时间应用读到的还是旧值，所以这里主动按新上限收口一次。
+     *   ② ColorOS 当前会话的物理 nits/brightness —— 必须先经过 DPC 后处理重算，再让真实
+     *      nits 产生比值；提前只改已发布比值，会让 SDR 压暗与实际提亮脱节。
      * 值本身由 ratioCap() 每秒从 Settings.System 重读，App 侧写完 1 秒内到这里。
      */
     @Volatile private var capApplied = Float.NaN
@@ -1783,14 +1795,21 @@ object HdrBoostHook {
         if (!enabled()) return
         val cap = ratioCap()
         val prev = capApplied
-        capApplied = cap
-        if (prev.isNaN() || Math.abs(cap - prev) < 0.01f) return
+        if (prev.isNaN() || Math.abs(cap - prev) < 0.01f) {
+            capApplied = cap
+            return
+        }
         Xp.log("$TAG: app ratio cap " + f2(prev) + " -> " + f2(cap) + ", applying live")
         val used = splineCap
         if (splineInstalled && !used.isNaN() && Math.abs(cap - used) > 0.01f) {
             splineInstalled = false
             installSpecificSpline()
         }
+        if (!aospMode && hdrOn) {
+            if (requestPowerUpdate(stateGen)) capApplied = cap
+            return
+        }
+        capApplied = cap
         val cur = currentHdrSdrRatio()
         if (!cur.isNaN() && cur > cap + 0.01f && forceHdrSdrRatio(aospDev, cap)) {
             lastForcedRatio = cap

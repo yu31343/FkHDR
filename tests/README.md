@@ -25,7 +25,7 @@ connect to devices. They generate build output in temporary directories.
 
 | Suite | Coverage |
 | --- | --- |
-| `hdr-core` | Actual HDR Hook code: validated brightness targets, GENERIC/SPECIFIC transitions, exit/disabled restoration and retries, late tasks, device capture and per-user enable state. |
+| `hdr-core` | Actual HDR Hook code: validated brightness targets, GENERIC/SPECIFIC transitions, exit/disabled restoration and retries, late tasks, device capture, per-user enable state, and ColorOS live cap updates through the DPC/postprocess path with native/fallback ceilings. |
 | `hdr-boundary` | Actual SDR dimmer, config and module entry code: SurfaceControl restoration/retries, settings fallback, user routing and classloader compatibility. |
 | `legacy` | Color calculations, settings rejection/root queue, playback session lifetime, disabled-state cleanup and diagnostic archive failures. |
 | `player` | Actual player engine and extracted activity methods: EOS, decode/source errors, restart, MediaSession stop, Surface removal, window HDR reset and stale callbacks during a new Surface request. |
