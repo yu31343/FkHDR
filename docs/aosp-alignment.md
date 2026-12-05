@@ -145,7 +145,7 @@ v1.7.6 的三个改动：
 
 - HDR 判定改为「SF 图层证据优先」：`sfLayerHasHdrMetadata()` 的 `sfMeta` 为 `true` 就是 HDR；为 `false` 且非 AOSP 栈就不是 HDR；只有 `null`（读不到 SF 状态）才回落到窗口 colorMode、媒体会话与 `hdrWindows`。SF 证据来自 `dataspace=0x188a`（BT2020/PQ）与 `current hdr/sdr ratio > 1.5`，都是 SF dump 里的真实字段，不受窗口属性残留影响。
 - 新增 `suppressStaleBoost()`：`hdrMetaCache == false`（SF 明确没有 HDR 图层）且驱动把 `getNit()/getSdrNit()` 抬到 1.02 以上时，`setNit(getSdrNit())` 把亮度按回 SDR，日志 `hdr off but vendor boosting X -> sdr Y (suppressed)`。它挂在 `convertNitToBrightness()` before 钩子里 `!hdrOn` 的分支，AOSP 栈不走厂商驱动时自然不触发。
-- 退出回落扩展到所有平台。当前实现中，`HDR_EXIT_HOLD_MS`（1200ms）用于退出判定迟滞；`gateUntil` 对应 5 秒比值回落窗口，窗口内每 `FORCE_MIN_INTERVAL_MS`（500ms）检查一次有限旧比值并尝试恢复 `1.0`，不可用的 NaN 不作高比值处理。§4.5 的关闭清理还会有限监测迟到写入；这些都不是所有设备必须在 2 秒内恢复的承诺。
+- 当时把退出回落扩展到所有平台。当前 `HDR_EXIT_HOLD_MS`（1200ms）只用于 AOSP 退出判定迟滞；`gateUntil` 的 5 秒有限旧比值恢复也只在 AOSP 分支强写 `1.0`。ColorOS 在本模块拥有的退出阶段请求主屏 SDR 目标，并在 `convertNitToBrightness()` 前尝试设置无动画和双零速率；本轮 ROM 的 builder 保留零速率，不被后续正速率覆盖。压暗跟随 `handleHdrSdrNitsChanged()` 的主屏下游提交值，不以目标接受、驱动标志清理或强写比值证明背光已回落。退出观测最多保留 5 秒，作为异常兜底，正常退出不等待该时限。媒体/WMS 负向事件会立即失效 SF 缓存，并在 250ms 后按当前状态补查一次，覆盖异步撤层。私有接口及硬件效果仍须逐 ROM 验证；同目标重建也不保证重启动画。
 
 平板实测（一加平板 Pro / Android 16 / ColorOS，验收 App 开 HDR 6 秒后关闭）：
 
@@ -291,6 +291,7 @@ HDR 内容关掉之后，窗口属性里的 colorMode 可能还带着 HDR（实�
 
 - 首次修复共 60 项回归通过：主线 HDR 21、边界 15、legacy 15、播放器 9；系统下限调整后另行复核 API 31/36 加载边界。本次 cap 修复新增 9 项，完整主链 30/30 通过。夹具直接编译/提取生产源码，运行方式和限制见 [tests/README.md](../tests/README.md)。
 - 首次主模块 release、legacy release 与播放器 debug 构建及对应 Lint 通过，0 错误，警告数分别为 7 / 20 / 8。本次仅重建修改过的主模块，release 与 Lint 通过，仍为 0 错误、7 警告。
+- 当前工作区的 ColorOS 退出恢复改动完成后，完整宿主回归 86/86 通过（主链 47、边界 15、legacy 15、播放器 9）；主模块 release 与 Lint 再次通过，0 错误、7 警告。该退出恢复版本尚未在真机复测；此前退出预检使用不同候选源码，不能作为当前源码的动画效果证据。
 - 三个打包 APK 的最低 API 均已用 `aapt2` 核对为 31。主模块版本仍为 `versionCode = 35` / `versionName = "1.8.1"`。
 - 本轮已在 OPD2404 / Android 16 / ColorOS 16.0.1.301 复测 cap、SDR/HDR、开关、快速重播、布局变化及 EOF，20 个修复后快照通过。首轮还覆盖播放器初始化错误、MediaSession stop 与进程死亡。完整范围与构建身份见 [真机回归记录](device-validation-2026-12-05.md)。SF nits 与 DPC 均为逻辑读数，未作亮度计测量。
 

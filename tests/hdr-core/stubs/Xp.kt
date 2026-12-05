@@ -33,6 +33,7 @@ object Xp {
 
 object XpHelpers {
     val classes = mutableMapOf<String, Class<*>>()
+    @Volatile var afterGetFloatField: ((Any?, String, Float) -> Unit)? = null
 
     fun findClass(name: String, loader: ClassLoader): Class<*> =
         classes[name] ?: throw ClassNotFoundException(name)
@@ -52,7 +53,11 @@ object XpHelpers {
     fun getObjectField(obj: Any?, name: String): Any? = field(obj, name).get(obj)
     fun getBooleanField(obj: Any?, name: String): Boolean = field(obj, name).getBoolean(obj)
     fun getIntField(obj: Any?, name: String): Int = field(obj, name).getInt(obj)
-    fun getFloatField(obj: Any?, name: String): Float = field(obj, name).getFloat(obj)
+    fun getFloatField(obj: Any?, name: String): Float {
+        val value = field(obj, name).getFloat(obj)
+        afterGetFloatField?.invoke(obj, name, value)
+        return value
+    }
     fun setObjectField(obj: Any?, name: String, value: Any?) { field(obj, name).set(obj, value) }
     fun setBooleanField(obj: Any?, name: String, value: Boolean) { field(obj, name).setBoolean(obj, value) }
     fun setFloatField(obj: Any?, name: String, value: Float) { field(obj, name).setFloat(obj, value) }

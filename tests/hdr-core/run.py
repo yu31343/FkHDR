@@ -45,6 +45,23 @@ CASES = (
     "coloros_cap_clamp_slew",
     "coloros_cap_fallback_slew",
     "coloros_cap_curve_limit",
+    "coloros_exit_applied",
+    "coloros_exit_pipeline",
+    "coloros_exit_stale_target",
+    "coloros_exit_disabled_pipeline",
+    "coloros_exit_setter_retry",
+    "coloros_exit_sticky_zero_rates",
+    "coloros_primary_routing",
+    "coloros_exit_nan_timeout",
+    "coloros_exit_new_generation",
+    "media_exit_recheck",
+    "media_exit_recheck_cancel",
+    "coloros_restore_reentrant",
+    "coloros_exit_old_baseline",
+    "window_exit_recheck",
+    "coloros_exit_final_sample_before_arm",
+    "coloros_exit_final_sample_after_arm",
+    "coloros_exit_final_sample_before_watcher",
 )
 
 
