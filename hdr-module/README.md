@@ -1,6 +1,6 @@
 # FkHDR — 独立 HDR 提亮修复模块
 
-> 当前版本：v1.8.1 / versionCode 35（libxposed API 102）。实现细节与 AOSP 基线见 [docs/aosp-alignment.md](../docs/aosp-alignment.md)。
+> 当前版本：v1.8.2 / versionCode 36（libxposed API 102）。实现细节与 AOSP 基线见 [docs/aosp-alignment.md](../docs/aosp-alignment.md)。
 > 历史实机状态：Redmi 22041216C / Android 15 / HyperOS 在 v1.7.6 验收通过（专项链系统自算）；一加平板 Pro OPD2404 / Android 16 / ColorOS 在 v1.7.6 验收通过（原生驱动 + GENERIC 兜底，关掉 HDR 后比值 2 秒内回落），v1.8.0 在同一台平板上复验 SDR 压暗。这些记录不代表本轮源码或 Android 12 已完成真机验收。静态作用域写在 APK 里，无需手动勾选作用域。
 
 | 项 | 值 |
@@ -343,6 +343,7 @@ v1.8.0 在同一台平板上复验（探针播放器播 HDR10 测试片）：
 
 ## 验证与 GAP
 
+- **v1.8.2**：跟踪 ColorOS HDR 活跃期间实际应用的亮度比值，并在退出 HDR 时执行限时恢复，抑制过期提亮目标；主链补充恢复、速切换与重试回归。宿主回归 86/86 通过，release 构建与 Lint 通过。OPD2404 / Android 16 上的停止恢复采样见 [真机回归记录](../docs/device-validation-2026-12-05.md)；该记录的设备 APK 是版本 1.8.1、versionCode 35 的验收构建。
 - **本轮宿主验证（2026-12-05）**：首次 60 项回归通过，系统下限调整后另行复核 API 31/36 加载边界。当前工作区退出恢复改动后的完整宿主回归为 86/86（主链 47、边界 15、legacy 15、播放器 9）；主模块 release 构建与 Lint 通过，0 错误、7 警告。当前源码随后已在 OPD2404 上完成一次 HDR 停止恢复采样，具体范围和时间分辨率见 [真机回归记录](../docs/device-validation-2026-12-05.md)；旧版记录不作为当前实现的证据。测试运行方式和夹具边界见 [tests/README.md](../tests/README.md)。
 - **真机发现后的追加修复**：ColorOS 上限热更新改为 DPC 重算，原生与 fallback 的下降目标均受限。新增 9 项源码回归，完整主链 30/30 通过；主模块重新构建与 Lint 通过（0 错误、7 警告）。媒体生命周期夹具的后台竞争另以测试同步消除，未因此修改生产逻辑。
 - **本轮真机回归**：OPD2404、Android 16 / API 36、ColorOS 16.0.1.301。新 APK 的 20 个有效快照通过，SF nits 比随 cap 5→2→5 约为 5.000007→2.000768→5.000007，device/base ratio 与 SDR 矩阵近似反比对齐；SDR、cap 1、禁用/重新启用、半屏切换、快速重播及 EOF 清理通过。数值是系统逻辑读数，未使用亮度计；原始失败记录与首轮播放器异常场景见 [真机回归记录](../docs/device-validation-2026-12-05.md)。

@@ -15,8 +15,8 @@ android {
         applicationId = "io.github.benbaobaoshigemi.fkhdr"
         minSdk = 31
         targetSdk = 34
-        versionCode = 35
-        versionName = "1.8.1"
+        versionCode = 36
+        versionName = "1.8.2"
     }
 
     // 仓库不带签名文件。本地放了 keystore/fkoscreen-debug.jks 就用它（能和已装的旧版覆盖升级），

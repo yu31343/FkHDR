@@ -1,6 +1,6 @@
 # AOSP 对齐记录（HDR / hdrSdrRatio）
 
-> 当前实现：FkHDR v1.8.1（versionCode 35，libxposed API 102）。审查对象是 `hdr-module/`；`module/`（legacy API 82）只作历史参考。
+> 当前实现：FkHDR v1.8.2（versionCode 36，libxposed API 102）。审查对象是 `hdr-module/`；`module/`（legacy API 82）只作历史参考。
 > 设计原则：GENERIC 兜底和 watcher 始终安装；专项链路只是运行时健康开关；不把启动期静态探测当作永久事实。
 > 验证状态：本轮宿主回归、构建与 Lint 已通过；OPD2404 / Android 16 / ColorOS 真机发现的 cap 热更新缺陷已修复并复测，见 §8 与 [2026-12-05 真机记录](device-validation-2026-12-05.md)。v1.7.6 与 v1.8.0 的设备数据仍按历史样本保留，不能代替 Android 12 真机验收。
 
@@ -291,8 +291,8 @@ HDR 内容关掉之后，窗口属性里的 colorMode 可能还带着 HDR（实�
 
 - 首次修复共 60 项回归通过：主线 HDR 21、边界 15、legacy 15、播放器 9；系统下限调整后另行复核 API 31/36 加载边界。本次 cap 修复新增 9 项，完整主链 30/30 通过。夹具直接编译/提取生产源码，运行方式和限制见 [tests/README.md](../tests/README.md)。
 - 首次主模块 release、legacy release 与播放器 debug 构建及对应 Lint 通过，0 错误，警告数分别为 7 / 20 / 8。本次仅重建修改过的主模块，release 与 Lint 通过，仍为 0 错误、7 警告。
-- 当前工作区的 ColorOS 退出恢复改动完成后，完整宿主回归 86/86 通过（主链 47、边界 15、legacy 15、播放器 9）；主模块 release 与 Lint 再次通过，0 错误、7 警告。该退出恢复版本尚未在真机复测；此前退出预检使用不同候选源码，不能作为当前源码的动画效果证据。
-- 三个打包 APK 的最低 API 均已用 `aapt2` 核对为 31。主模块版本仍为 `versionCode = 35` / `versionName = "1.8.1"`。
+- 当前工作区的 ColorOS 退出恢复改动完成后，完整宿主回归 86/86 通过（主链 47、边界 15、legacy 15、播放器 9）；主模块 release 与 Lint 再次通过，0 错误、7 警告。OPD2404 上完成一次停止恢复补充采样，显示基线在约 0.30 秒快照时已恢复；单次非原子采样不能证明逐帧变化或无动画 snap，详见真机记录。
+- 三个打包 APK 的最低 API 均已用 `aapt2` 核对为 31。v1.8.2 主模块将 `versionCode` 提升为 36，`versionName` 提升为 `1.8.2`；设备验收 APK 对应 versionCode 35。
 - 本轮已在 OPD2404 / Android 16 / ColorOS 16.0.1.301 复测 cap、SDR/HDR、开关、快速重播、布局变化及 EOF，20 个修复后快照通过。首轮还覆盖播放器初始化错误、MediaSession stop 与进程死亡。完整范围与构建身份见 [真机回归记录](device-validation-2026-12-05.md)。SF nits 与 DPC 均为逻辑读数，未作亮度计测量。
 
 ### 历史真机记录（v1.7.x / v1.8.0）

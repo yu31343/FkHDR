@@ -5,7 +5,7 @@
 
 ColorOS / HyperOS 的显示栈在播放 HDR 内容时不一定提亮面板，也不一定把真实的 HDR/SDR 比值发布给应用。表现就是「HDR 视频看着没比 SDR 亮」「验收工具显示 ❌ 或比率恒为 1.0」。FkHDR 是一个 LSPosed 模块，优先使用可用的厂商原生提亮链，失配时尝试 AOSP 通用链路；实际效果取决于系统接口与面板能力。
 
-> 当前版本 **v1.8.1 / versionCode 35**，模块框架 **libxposed API 102**（LSPosed 2.x）。
+> 当前版本 **v1.8.2 / versionCode 36**，模块框架 **libxposed API 102**（LSPosed 2.x）。
 > 最低支持 **Android 12（API 31）**；主模块、历史模块和探针播放器统一使用此下限，不再维护更低版本兼容分支。
 > 实现细节：[hdr-module/README.md](hdr-module/README.md)　AOSP 逐条对照：[docs/aosp-alignment.md](docs/aosp-alignment.md)
 
@@ -36,7 +36,7 @@ ColorOS / HyperOS 的显示栈在播放 HDR 内容时不一定提亮面板，也
 ## 安装
 
 1. 装 LSPosed 2.x（libxposed API 102）。
-2. `adb install -r fkhdr-v1.8.1.apk`，在 LSPosed 里启用 FkHDR，重启 `system_server` 或整机。
+2. `adb install -r FkHDR-v1.8.2.apk`，在 LSPosed 里启用 FkHDR，重启 `system_server` 或整机。
 3. 作用域已经静态写在 APK 里（`system` + `com.android.providers.settings`），不用手动勾选。
 4. 验证：按该 ROM 可观测的日志与显示状态，核对 HDR 识别、提亮和退出恢复。在提供比值的设备上可用 `adb shell dumpsys display | grep -i hdrSdrRatio` 辅助检查；API 34+ 应用还可使用公开接口。缺少该字段或比值不可用，不能单独作为模块失败的判据；历史样机的「2 秒回落」也不是所有设备的时限承诺。
 
