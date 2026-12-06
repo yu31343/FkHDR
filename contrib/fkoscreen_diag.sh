@@ -1,13 +1,14 @@
 #!/system/bin/sh
 # FkOScreen HDR 修复 —— 一键诊断信息收集
 # 用法（Termux 里执行 tsu 后）：sh /sdcard/fkoscreen_diag.sh
-# 产物：/sdcard/fkoscreen_diag.zip
+# 产物：/sdcard/fkoscreen_diag.tar（tar 不可用时退回 .zip）
 
-OUT=/sdcard/fkoscreen_diag.zip
+OUT=/sdcard/fkoscreen_diag.tar
 WORK=/data/local/tmp/fkodiag
 PKG=io.github.benbaobaoshigemi.fkoscreen
 
-rm -rf "$WORK"; mkdir -p "$WORK"; cd "$WORK" || exit 1
+rm -rf "$WORK"
+mkdir -p "$WORK" && cd "$WORK" || exit 1
 
 {
   echo "===== 系统版本 ====="
@@ -54,22 +55,29 @@ cp /data/adb/lspd/config/modules_config.db . 2>/dev/null
 ls -la /vendor/etc/displayconfig/ > displayconfig.txt 2>&1
 echo "hdr_enhance_method count: $(grep -c hdr_enhance_method /my_product/vendor/etc/display_brightness_app_list.xml 2>/dev/null)" >> displayconfig.txt
 
-# 打包：优先 tar（ColorOS 自带），失败则用 zip
+# 打包成功后才删除采集目录；失败时保留原始资料，便于手动取走。
 rm -f "$OUT"
-cd /data/local/tmp
+cd /data/local/tmp || exit 1
 if tar -cf /data/local/tmp/fkodiag.tar fkodiag 2>/dev/null; then
-  cp /data/local/tmp/fkodiag.tar "$OUT"
+  if ! cp /data/local/tmp/fkodiag.tar "$OUT"; then
+    echo "复制失败，请手动发送 $WORK 目录内容"
+    exit 1
+  fi
   rm -f /data/local/tmp/fkodiag.tar
 else
-  zip -qr "$OUT" fkodiag || cp -r fkodiag "$OUT"
+  OUT=/sdcard/fkoscreen_diag.zip
+  rm -f "$OUT"
+  if ! zip -qr "$OUT" fkodiag; then
+    echo "打包失败，请手动发送 $WORK 目录内容"
+    exit 1
+  fi
 fi
 rm -rf "$WORK"
 
-if [ -d "$OUT" ]; then
-  echo "完成（目录）：$OUT"
-elif [ -f "$OUT" ]; then
+if [ -f "$OUT" ]; then
   echo "完成：$OUT"
   ls -la "$OUT"
 else
-  echo "失败，请手动发送 /data/local/tmp/fkodiag 目录内容"
+  echo "失败：未找到归档文件 $OUT"
+  exit 1
 fi

@@ -2,7 +2,9 @@ package io.github.fkhdr
 
 import android.content.Context
 import android.content.SharedPreferences
-import java.io.File
+import android.os.Binder
+import android.os.Process
+import android.os.SystemClock
 
 /**
  * FkHDR 配置读写（独立模块，与 FkOScreen 完全解耦，但沿用同一 Settings.System 键以便继承旧设置）。
@@ -29,13 +31,7 @@ object Config {
 
     /** 读封顶上限；读不到用默认 5.0 */
     fun getRatioMax(): Float {
-        val fromSettings = try {
-            val cr = appContext()?.contentResolver
-            if (cr == null) null
-            else android.provider.Settings.System.getFloat(cr, KEY_RATIO_MAX, DEFAULT_RATIO_MAX)
-        } catch (_: Throwable) {
-            null
-        }
+        val fromSettings = getSettingFloat(KEY_RATIO_MAX, Float.NaN).takeIf { it.isFinite() }
         // 与 getBooleanConfig 一致：system_server 里绝不碰模块私有 prefs（会 avc denied 刷屏，
         // 而且这里处在亮度 ramp 的关键路径上，文件 IO 会直接掉帧）。
         val v = fromSettings ?: if (inModuleProcess()) {
@@ -47,12 +43,12 @@ object Config {
         } else {
             DEFAULT_RATIO_MAX
         }
-        return v.coerceIn(MIN_RATIO_MAX, MAX_RATIO_MAX)
+        return v.takeIf { it.isFinite() }?.coerceIn(MIN_RATIO_MAX, MAX_RATIO_MAX) ?: DEFAULT_RATIO_MAX
     }
 
     /** 写封顶上限 */
     fun setRatioMax(ctx: Context, value: Float): Boolean {
-        val v = value.coerceIn(MIN_RATIO_MAX, MAX_RATIO_MAX)
+        val v = value.takeIf { it.isFinite() }?.coerceIn(MIN_RATIO_MAX, MAX_RATIO_MAX) ?: DEFAULT_RATIO_MAX
         try {
             getAppPrefs(ctx).edit().putFloat(KEY_RATIO_MAX, v).apply()
         } catch (_: Throwable) {
@@ -66,7 +62,7 @@ object Config {
             Thread {
                 try {
                     Runtime.getRuntime()
-                        .exec(arrayOf("su", "-c", "settings put system " + KEY_RATIO_MAX + " " + v))
+                        .exec(arrayOf("su", "-c", "settings --user ${ctx.applicationInfo.uid / 100000} put system $KEY_RATIO_MAX $v"))
                         .waitFor()
                 } catch (_: Throwable) {
                 }
@@ -125,20 +121,60 @@ object Config {
         false
     }
 
-    /** 读 Settings.System 的 int 开关；读不到（无 Context / 无该键 / 抛异常）返回 -1 */
-    fun getSettingInt(key: String): Int {
+    private var foregroundUser = -1
+    private var foregroundUserAt = -1000L
+
+    /** system_server 跟随前台用户；普通应用始终使用自身用户。 */
+    @Synchronized
+    fun settingsUserId(): Int {
+        val ownUser = Process.myUid() / 100000
+        if (Process.myUid() != Process.SYSTEM_UID) return ownUser
+        val now = SystemClock.elapsedRealtime()
+        if (foregroundUser >= 0 && now - foregroundUserAt < 1000L) return foregroundUser
+        val identity = Binder.clearCallingIdentity()
         return try {
-            val cr = appContext()?.contentResolver ?: return -1
-            android.provider.Settings.System.getInt(cr, key, -1)
+            val user = Class.forName("android.app.ActivityManager")
+                .getMethod("getCurrentUser").invoke(null) as Int
+            check(user >= 0)
+            foregroundUser = user
+            foregroundUserAt = now
+            user
         } catch (_: Throwable) {
-            -1
+            foregroundUser = -1
+            ownUser
+        } finally {
+            Binder.restoreCallingIdentity(identity)
         }
+    }
+
+    private fun settingString(key: String): String? {
+        val cr = appContext()?.contentResolver ?: return null
+        if (Process.myUid() != Process.SYSTEM_UID) {
+            return android.provider.Settings.System.getString(cr, key)
+        }
+        // getSystemContext 的 resolver 固定属于 user 0，不能用普通 getInt/getFloat。
+        val user = settingsUserId()
+        val identity = Binder.clearCallingIdentity()
+        return try {
+            android.provider.Settings.System::class.java.getMethod(
+                "getStringForUser", android.content.ContentResolver::class.java,
+                String::class.java, Int::class.javaPrimitiveType
+            ).invoke(null, cr, key, user) as? String
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    /** 读 Settings.System 的 int 开关；读不到返回 -1。 */
+    fun getSettingInt(key: String): Int = try {
+        settingString(key)?.toIntOrNull() ?: -1
+    } catch (_: Throwable) {
+        -1
     }
 
     /** 读 Settings.System 的浮点值；读不到返回 def，用于 UI 写入后回读校验。 */
     fun getSettingFloat(key: String, def: Float): Float = try {
-        val cr = appContext()?.contentResolver ?: return def
-        android.provider.Settings.System.getFloat(cr, key, def)
+        settingString(key)?.toFloatOrNull() ?: def
     } catch (_: Throwable) {
         def
     }
@@ -170,7 +206,6 @@ object Config {
             getAppPrefs(ctx).edit().putBoolean(key, value).apply()
         } catch (_: Throwable) {
         }
-        fixPermissions(ctx)
         val intValue = if (value) 1 else 0
         var err = ""
         val written = try {
@@ -185,7 +220,7 @@ object Config {
             Thread {
                 try {
                     val p = Runtime.getRuntime()
-                        .exec(arrayOf("su", "-c", "settings put system $key $intValue"))
+                        .exec(arrayOf("su", "-c", "settings --user ${ctx.applicationInfo.uid / 100000} put system $key $intValue"))
                     val code = p.waitFor()
                     android.util.Log.i("FkHDR", "writeConfig su fallback exit=" + code)
                 } catch (t: Throwable) {
@@ -198,27 +233,6 @@ object Config {
 
     fun getAppPrefs(ctx: Context): SharedPreferences =
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-    private fun fixPermissions(ctx: Context) {
-        try {
-            val prefsFile = File(ctx.filesDir.parentFile, "shared_prefs/$PREFS_NAME.xml")
-            if (!prefsFile.exists()) return
-            prefsFile.setReadable(true, false)
-            prefsFile.parentFile?.setReadable(true, false)
-            prefsFile.parentFile?.setExecutable(true, false)
-            ctx.filesDir.parentFile?.setExecutable(true, false)
-            ctx.filesDir.parentFile?.setReadable(true, false)
-            Thread {
-                try {
-                    Runtime.getRuntime()
-                        .exec(arrayOf("su", "-c", "chmod 666 ${prefsFile.absolutePath}"))
-                        .waitFor()
-                } catch (_: Throwable) {
-                }
-            }.start()
-        } catch (_: Throwable) {
-        }
-    }
 }
 
 /** 只读 prefs 门面：拿不到 Context 时全部返回默认值，不抛异常。 */

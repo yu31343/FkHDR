@@ -1,11 +1,12 @@
 # FkHDR — 独立 HDR 提亮修复模块
 
-> 当前版本：v1.8.1 / versionCode 35（libxposed API 102）。实现细节与 AOSP 基线见 [docs/aosp-alignment.md](../docs/aosp-alignment.md)。
-> 状态：Redmi 22041216C / Android 15 / HyperOS 在 v1.7.6 验收通过（专项链系统自算）；一加平板 Pro OPD2404 / Android 16 / ColorOS 在 v1.7.6 验收通过（原生驱动 + GENERIC 兜底，关掉 HDR 后比值 2 秒内回落），v1.8.0 在同一台平板上新增「视频 HDR 时全局压暗 SDR」。静态作用域写在 APK 里，装好启用即可，无需手动勾选作用域。
+> 当前版本：v1.8.2 / versionCode 36（libxposed API 102）。实现细节与 AOSP 基线见 [docs/aosp-alignment.md](../docs/aosp-alignment.md)。
+> 历史实机状态：Redmi 22041216C / Android 15 / HyperOS 在 v1.7.6 验收通过（专项链系统自算）；一加平板 Pro OPD2404 / Android 16 / ColorOS 在 v1.7.6 验收通过（原生驱动 + GENERIC 兜底，关掉 HDR 后比值 2 秒内回落），v1.8.0 在同一台平板上复验 SDR 压暗。这些记录不代表本轮源码或 Android 12 已完成真机验收。静态作用域写在 APK 里，无需手动勾选作用域。
 
 | 项 | 值 |
 |---|---|
 | 包名 | `io.github.benbaobaoshigemi.fkhdr` |
+| 最低系统 | Android 12（API 31） |
 | 入口 | `io.github.fkhdr.FkModule`（注册在 `META-INF/xposed/java_init.list`） |
 | 作用域 | `META-INF/xposed/scope.list`：`system`（system_server 的伪包名，不能写 `android`）+ `com.android.providers.settings`（免 root 写开关/上限），`staticScope=true` |
 | 依赖 | `io.github.libxposed:api:102.0.0`（compileOnly，运行时由框架提供）；不用 Compose、不用 androidx |
@@ -18,21 +19,50 @@
 
 ---
 
+<a id="api-compatibility"></a>
+
+## API 等级与功能差异
+
+主模块、历史模块与探针播放器的 `minSdk` 均为 **31（Android 12）**，不再维护低于此版本的兼容分支。这是项目的支持下限，并不表示 Android 12 才开始支持 HDR：例如 `Display.getHdrCapabilities()` 从 API 24 就已存在。**满足系统版本下限，只表示满足 APK 的版本要求，不保证每项 HDR 功能可用。** 还需要兼容的模块框架、ROM 接口、面板与显示合成链路。
+
+| 系统 / API 等级 | 可依赖的版本边界 | 功能限制与验收方式 |
+|---|---|---|
+| Android 12 / 12L，API 31 / 32 | 满足本项目最低系统版本；按运行时探测尝试 OEM 或 GENERIC 链路 | 没有 API 34 新增的公开比值查询/监听接口，也不能假定具备 Android 13 的系统 SDR 调光链路。按 ROM 日志、HDR 识别、亮度与退出恢复逐项验证。 |
+| Android 13，API 33 | 系统提供 SDR 调光框架，实际支持取决于 HWC/HAL 与设备实现 | 仍没有上述公开比值接口；不能仅凭版本号认定提亮、逐层压暗或模块颜色矩阵一定有效。 |
+| Android 14 及以上，API 34+ | 提供 `Display.getHdrSdrRatio()`、`isHdrSdrRatioAvailable()` 与 `registerHdrSdrRatioChangedListener(Executor, Consumer<Display>)` | 应先检查比值可用性，再观察播放与退出变化。接口存在、比值有限或验收 App 显示支持，都不能单独证明面板提亮或 HWC 调光正确。 |
+
+厂商可能回移、修改或省略内部字段与方法，因此模块仍按运行时能力安装钩子，不用 API 等级强行打开私有通路：
+
+- **面板提亮 / HBM**：需要可用的原生驱动，或可信的亮度曲线与一致量纲；没有可信目标就保持系统亮度，不用峰值强推。
+- **专项链 / GENERIC**：专项链需通过曲线与比值写入验证，失配则降级；GENERIC 安装成功仅表示可以尝试可用钩子，不保证实际增亮或发布比值。
+- **比值发布**：只有 ROM 实际提供相应字段、回调与同步条件时才尝试。把 APK 下限设为 31 不会给旧系统补上 API 34 的公开接口；内部 NaN 表示比值不可用。
+- **SDR 压暗**：系统的 HWC 逐层调光与本模块 ColorOS 路径的 `SurfaceControl` 颜色矩阵是两条路径。后者按观测比值作用于登记的 SDR 窗口；记录中的一加平板 Pro 上仅 CLIENT 合成图层可见变暗，不能保证 DEVICE 合成或其它设备同样有效。AOSP 路径不重复施加该矩阵，也不代表系统调光一定可用。
+- **ColorOS 快速退出**：依赖可识别的主屏 DPC、厂商亮度 builder 的无动画 / 零速率接口和下游 nits 回调。模块按运行时能力尝试加速 SDR 恢复；私有接口缺失时不会因 API 等级达标就认定加速成功，也不强写比值冒充背光已经回落。
+- **硬件上限**：HDR 格式、面板峰值和 HWC 能力由设备决定，模块不能补出硬件缺失的 HDR 输出能力。
+
+验收时先确认模块已加载，再核对 HDR 进入、亮度变化与退出恢复；只有设备实际提供比值时才增加该项检查。`dumpsys display` 缺少 `hdrSdrRatio` 或公开接口报告不可用，均不能单独证明模块加载失败。历史记录中的 2 秒回落与具体比值只是对应样机结果。
+
+这里的 API 31 / 34 是 **Android SDK API 等级**；主模块要求的 **libxposed API 102** 是模块框架接口版本，两者不是同一套编号。基础 HDR 能力、公开比值接口和实际混合调光也应分别判断。
+
+官方依据：[Display API 参考](https://developer.android.com/reference/android/view/Display)、[API 34 的 Display 接口变更](https://developer.android.com/sdk/api_diff/34/changes/android.view.Display)、[AOSP 混合 SDR/HDR 与 SDR 调光](https://source.android.com/docs/core/display/mixed-sdr-hdr)、[非 SDK 接口限制](https://developer.android.com/guide/app-compatibility/restrictions-non-sdk-interfaces)。
+
 ## 支持与兜底
 
 | 平台 | 主链路 | 兜底 |
 |---|---|---|
-| ColorOS / 一加 / OPPO / realme | OEM 原生提亮驱动、后处理与 feature 钩子 | OPPO 通路全部失配时启用 AOSP 兜底 |
-| 类原生 / AOSP 显示栈 | 运行时验证成功后使用专项链（spline + 比值接管） | **始终安装** request/state 捕获、亮度注入、比值发布、媒体/WMS 检测与 watcher |
+| ColorOS / 一加 / OPPO / realme | OEM 原生提亮驱动、后处理与 feature 钩子 | OPPO 通路失配时尝试 AOSP 兜底，仍受可用字段和曲线限制 |
+| 类原生 / AOSP 显示栈 | 运行时验证成功后使用专项链（spline + 比值接管） | 始终尝试安装 request/state 捕获、亮度注入、比值发布、媒体/WMS 检测与 watcher；实际可用项由 ROM 决定 |
 | 其他 | 通用 DPC / WMS / 媒体会话 / HDR 检测 | 找不到私有字段时不写系统状态，保持原路径 |
 
 专项链只是运行时优化开关：`splineInstalled`、`ratioBypassInstalled`、`ratioBypassVerified` 全部成立才抑制 GENERIC 补偿；任一环节失败、曲线被系统换回、或 2 秒内仍没有有限有效比值，watcher 退回 GENERIC。
 
-AOSP 分支不再强制 `isSupportSdrToHdrRatio()`，也不再写 `mSupportUltraHDR` / `mForceSurfaceControl`。比值不可用时系统内部保持 `Float.NaN`，但重建 `DisplayDeviceInfo` 之前会把 NaN 归一成 `1.0`：AOSP 的 `Display.isHdrSdrRatioAvailable()` 就是 `!Float.isNaN(hdrSdrRatio)`，不归一的话应用侧永远看到「不支持」、永远不注册监听器，专项链写进去的真实比值也没人消费（v1.7.0 就是这样把 v1.6.1 的 ✔ 弄丢的）。ColorOS 分支的 OPPO Ext feature 钩子与 HBM 控制器字段是另一套设计，不能和 AOSP 比率闸门混为一谈。
+AOSP 分支不再强制 `isSupportSdrToHdrRatio()`，也不再写 `mSupportUltraHDR` / `mForceSurfaceControl`。无效比值计算保留 `Float.NaN`；在存在对应内部字段和更新方法的设备上，`hookRatioAvailability()` 会在重建 `DisplayDeviceInfo` 前把 NaN 归一成 `1.0`，让应用有机会注册后续比值监听。这会主动改变「不可用」的报告语义，不是 AOSP 对设备调光能力的认证，也不能补出旧系统缺少的公开 API。ColorOS 分支的 OPPO Ext feature 钩子与 HBM 控制器字段是另一套设计，不能和 AOSP 比率闸门混为一谈。
 
 ---
 
 ## v1.7.1 / v1.7.2 修了什么
+
+以下版本小节保留当时的问题、修复与设备读数；本轮源码行为以「工作原理」为准，验证范围以文末「验证与 GAP」为准。
 
 v1.7.0 换模块框架后出现三个真实问题，v1.7.1 与 v1.7.2 分别修掉：
 
@@ -69,7 +99,7 @@ ColorOS 平板上出现过「HDR 已经关了，比率还挂在 5.0，要等自�
 
 - HDR 判定优先采信 SF 的图层证据（`dataspace=0x188a`、`current hdr/sdr ratio`）：`sfMeta == true` 就是 HDR，`sfMeta == false` 且不是 AOSP 栈就不是 HDR，两者都拿不到才回落到窗口 colorMode、媒体会话与 `hdrWindows`。
 - 新增 `suppressStaleBoost()`：HDR 已退出但驱动仍在抬 nit 时，把 nit 直接限回 `sdrNit`，日志 `hdr off but vendor boosting X -> sdr Y (suppressed)`。
-- HDR 退出时所有平台都主动把比值写回 1.0（原来只有 AOSP 栈做）；每 500ms 查一次，`|ratio - 1| > 0.05` 就写，日志 `ratio restored 1.0 on HDR exit (was X)`。
+- 当时把主动写回比值扩展到所有平台。当前 AOSP 路径保留有限旧比值回落；ColorOS 路径改为请求 SDR 亮度并跟踪下游已提交 nits，不能先强写 `1.0` 再等待背光下降。当前过渡行为见下文「HDR 停止时的背光恢复」。
 
 平板实测（一加平板 Pro / Android 16 / ColorOS），开启 6 秒再关闭：
 
@@ -85,10 +115,10 @@ t+2    1.0                   718
 
 问题：ColorOS 上视频 HDR 只把面板亮度顶上去（`mgr pp ran nit=496.99 sdrNit=99.4 brightness=1660.95`），合成器不给 SDR 图层做 per-layer dimming，于是 HDR 内容变亮的同时桌面、播放器 UI 这些 SDR 内容也被一起抬亮，观感就是「只提亮、没压暗」。AOSP 在 `OutputLayer.cpp:351-361` 会算 `dimmingRatio = clamp(sdrWhitePointNits / displayBrightnessNits, 0, 1)` 交给 HWC，但这台设备的 HWC 返回 `DimmingStage::NONE`，不执行这一层。
 
-改法（只在 ColorOS 路径 `hdrOn && !aospMode` 时启用）：`SdrDimmer` 在 system_server 里遍历 `WindowManagerService.mWindowMap` 的全部窗口，给每个窗口的 `SurfaceControl` 下发 `SurfaceControl.Transaction#setColorTransform`（RGB 乘 1/ratio，口径与 AOSP 的 dimmingRatio 相同），最后一次 `apply()` 提交。窗口自己 `colorMode=HDR` 时跳过；视频走 SurfaceView 子图层，父窗口的矩阵不下发到子图层，所以 HDR 内容不受影响。退出 HDR 时下发一次 identity 还原。
+改法（只在 ColorOS 路径启用，当前还覆盖本模块提亮后的有界退出阶段）：`SdrDimmer` 在 system_server 里遍历 `WindowManagerService.mWindowMap` 的窗口，给 SDR 窗口的 `SurfaceControl` 下发 `SurfaceControl.Transaction#setColorTransform`（RGB 乘 1/ratio，口径与 AOSP 的 dimmingRatio 相同），批量 `apply()` 提交。窗口自己 `colorMode=HDR` 时跳过；视频走 SurfaceView 子图层，父窗口矩阵不用于压暗视频本身。当前实现按 Surface 实例跟踪已成功提交的矩阵，窗口变成 HDR、移出集合、替换 Surface 或完成 HDR 退出时恢复旧 Surface；失败的提交与恢复会重试。
 
-- 系数：`f = max(0.05, 1/ratio)`；ratio 优先读 `mCurrentHdrSdrRatio`，ColorOS 路径没有 `LocalDisplayDevice` 引用时退回厂商后处理链里观测到的 `nit/sdrNit`（`observedHdrRatio`）。
-- 没有 HDR 时绝不下发矩阵：颜色矩阵会改变合成路径，所以只在需要压暗时下发，退出时还原一次。
+- 系数：`f = max(0.05, 1/ratio)`；当前 ColorOS 路径优先采用本次 HDR 进入后收到的主屏下游 nits 比值，没有有效样本时回退到 `mCurrentHdrSdrRatio` 或厂商观测值。退出期间保留最后可信值，随有效提交值回落，不把 builder 目标当成完成证据。
+- 仅在需要压暗时提交非 identity 矩阵；没有 HDR 或模块关闭后仍可下发 identity，恢复本模块已修改的 Surface，失败时继续重试。
 - 范围是登记在 `mWindowMap` 里的所有窗口（桌面、状态栏、通知、后台应用），不是只压前台一个窗口。
 
 实测（一加平板 Pro / Android 16 / ColorOS，HDR10 测试片，上限 5.0）：
@@ -102,16 +132,18 @@ dumpsys SurfaceFlinger: colorTransform=[[0.200,0.000,0.000,0.000][0.000,0.200,0.
 - 同一帧里 HDR 视频的红色条仍是 `(255.0, 0.0, 30.2)`，与不压暗时一致 → HDR 内容没有被一起压。
 - `dumpsys display` 的 `hdrSdrRatio` 播放中 5.000007、停止后 1.0。
 
-关键坑：`Transaction#setColorTransform` 的 16 个 float 在本机由 native 侧按「列主序 3×3」解释（下标 0,1,2 = 第 0 列 = `m00,m10,m20`；3,4,5 = 第 1 列；6,7,8 = 第 2 列）。按行主序填 `(f,0,0, 0,f,0, 0,0,f, …)` 会把绿通道系数落到 `m21`，绿被压成 0、屏幕整体发紫（实测 `colorTransform=[[0.200,0.000,0.000,0.000][0.000,0.000,0.000,0.000][0.000,0.200,0.000,0.000][0.000,0.000,0.000,1.000]]`）。对角必须写在下标 0/4/8。
+关键坑：旧实现曾把 4×4 的 16 个 float 传给只接收 3×3 矩阵的接口，导致绿通道系数错位、画面发紫。当前传入 **9 个 float 的列主序 3×3 矩阵 + 3 个零偏移**；RGB 对角必须位于下标 0/4/8。
 
-GAP：只在 ColorOS 路径启用；AOSP 栈走系统自己的 per-layer dimming，不需要也不该重复压暗。HDR 与 SDR 共用同一块背光，这条压暗的前提是「面板亮度已经按比值抬高」（本机由厂商驱动保证）。生效范围见下一节的硬件边界。
+GAP：只在 ColorOS 路径启用；AOSP 路径由系统处理调光，模块不重复施加矩阵，但不保证每台 AOSP 设备实际支持逐层调光。此处压暗以面板亮度已按比值抬高为前提（历史样机由厂商驱动保证）。生效范围见下一节的硬件边界。
 
 ---
 ## v1.8.1：过渡斜坡 + 面板级压暗的硬件边界
 
-两件事：把 SDR 压暗的切换做成平滑斜坡；把「为什么这台机器上压暗只对一部分窗口生效」查到底并写进边界。
+两件事：平滑厂商后处理链的 nit 目标；把「为什么这台机器上压暗只对一部分窗口生效」查到底并写进边界。
 
-过渡斜坡：厂商驱动和 DPU 都拿 `nit/sdrNit` 当比值用，nit 一跳 SDR 就一步变暗/变亮。新增 `publishNit(builder, target, baseline)`，用一阶惯性（`nitSlewTauMs = 220f`，`next = cur + diff * (1 - exp(-dt/tau))`，dt 上限 200ms）把写进 builder 的 nit 拉成斜坡；`boost()`、`hdr nit clamped` 分支、`suppressStaleBoost()` 三处写 nit 的地方都走它，退出 HDR 时重置斜坡状态。
+过渡斜坡：厂商驱动和 DPU 都拿 `nit/sdrNit` 当比值用，nit 一跳 SDR 就一步变暗/变亮。`publishNit(builder, target, baseline)` 用一阶惯性（`nitSlewTauMs = 220f`，`next = cur + diff * (1 - exp(-dt/tau))`，dt 上限 200ms）平滑 HDR 提亮目标。当前退出抑制分支把发布值直接约束到 SDR，不再为下降目标叠加这一斜坡；退出 HDR 时仍重置下一次提亮的斜坡状态。
+
+220ms 是该一阶惯性的时间常数，不是完成动画的固定时长；`SdrDimmer` 自身按观测比值更新矩阵，没有独立的 220ms 矩阵动画。
 
 面板级压暗的边界（平板实测，HDR 播放中 `hdrSdrRatio=5.000007`）：
 
@@ -125,7 +157,7 @@ hwc: layer=0x0815d composition=DEVICE (2)
 - SurfaceFlinger 自己从不请求逐层压暗：AOSP 16 `OutputLayer.cpp:415` 的第一条分支是 `displayBrightnessNits == sdrWhitePointNits`，我们看到的输出（`whitePointNits` 等于显示亮度、`dimmingRatio=1`）正是这条分支。CompositionEngine 那份 output state 只在 HWC 支持 `DisplayBrightnessCommand` 时被写入，而 `displayBrightness=nullopt` 说明这台一直没进过那条分支。
 - 所以「打开 `setDimmingEnabled` 让 SF 重算」是 no-op：图层状态本来就是 `dimming enabled=true`。
 - `Transaction#setSecure(true)` 逼 CLIENT 合成也没用：HDR 播放中 24 个图层带着 0.2 矩阵，HWC entry 仍是 `composition=DEVICE (2)`，图层 dump 里 `secure: 1` 出现 0 次 —— ColorOS 的 SF 不接受给普通图层打 secure。
-- 结论：颜色矩阵只由 GPU 在合成时执行，因此**只有 CLIENT 合成的图层会在面板上真的变暗**（视频上的半透明 HUD、对话框、圆角/模糊层）；不透明应用窗口、输入法、系统 UI 在这台机器上是 DEVICE 合成，观感不变。要让整屏变暗只能强制全局 GPU 合成，性能开销不可接受，因此不做。
+- 结论（仅此 QC / ColorOS 平板样本）：**只有 CLIENT 合成的图层在面板上可见变暗**（视频上的半透明 HUD、对话框、圆角/模糊层）；不透明应用窗口、输入法、系统 UI 在这台机器上是 DEVICE 合成，观感不变。此处不推广为所有 HWC 的行为，也不强制全局 GPU 合成。
 
 ---
 
@@ -144,7 +176,7 @@ hwc: layer=0x0815d composition=DEVICE (2)
 - 生命周期：`onModuleLoaded` 记日志 → `onSystemServerStarting` 挂 HDR 主链 → `onPackageLoaded` 在 `com.android.providers.settings` 出现时挂设置白名单。
 - API 102 不允许再引用 `de.robv.android.xposed` 的任何类，所以原来的 `XC_MethodHook` before/after 钩子由 [xp/XpHook.kt](app/src/main/java/io/github/fkhdr/xp/XpHook.kt) 适配到拦截器链（`chain.proceed()` 前后执行）；[xp/Xp.kt](app/src/main/java/io/github/fkhdr/xp/Xp.kt) 提供 `hookAllMethods`/`hookAllConstructors`/`log`，[xp/XpHelpers.kt](app/src/main/java/io/github/fkhdr/xp/XpHelpers.kt) 替代 `XposedHelpers`。
 - 钩子 id 是 `"fkhdr:" + 类名 + "#" + 方法名 + 参数表 + "@" + hook 站点类名`：同一处重装是原子替换（`init` 重跑不叠层），不同源码点挂在同一个 `Executable` 上也能共存。少了末尾的站点类名，后装的钩子会把先装的顶掉（v1.7.0 的 bypass 就是这样被只读 probe 替换掉的）。
-- `SettingsProvider` 不在 `onSystemServerStarting` 里挂：Android 13+ 它跑在 system_server 内，但类在它自己的 APK classloader 里，必须等 `onPackageLoaded` 拿到 `defaultClassLoader`。
+- `SettingsProvider` 在目标包的 `onPackageLoaded` 中使用 `param.defaultClassLoader` 挂载，不依赖 system_server 的类加载器，也不保留低于 API 31 的加载分支。
 - 热重载未启用（`autoHotReload` 未声明）；模块更新后仍需重启设备或重启 system_server。
 
 ---
@@ -179,24 +211,25 @@ su -c 'killall system_server'
 
 | 属性 | 默认 | 说明 |
 |---|---|---|
-| `persist.sys.fkhdr.fix` | 开 | `0` = 关闭整个模块；所有状态写入、提亮请求、watcher 与延迟写入都会复查，关闭期间清空 HDR 判定缓存 |
+| `persist.sys.fkhdr.fix` | 开 | `0` = 停止新增提亮与比值接管；仍维护窗口/会话生命周期，并恢复本模块接管的亮度、HBM、原生增强与 SDR 矩阵，失败时重试 |
 | `persist.sys.fkhdr.factor` | 100 | 提亮倍数，由面板 nit 上限截断 |
 | `persist.sys.fkhdr.ratio_max` | 5.0 | 人工覆盖面板曲线推出的上限（`ratioCapAt` 优先用它）；界面滑块走的是 Settings.System，不是这个属性 |
 | `persist.sys.fkhdr.native` | 1 | `0` = 不用 OPPO 原生驱动 |
 | `persist.sys.fkhdr.fallback` | 1 | `0` = 关闭 ColorOS 后处理兜底 |
+| `persist.sys.fkhdr.video` | 1 | `0` = 不把视频播放算作 HDR 场景 |
+| `persist.sys.fkhdr.hbm` | 1 | `0` = 不主动进 HBM |
+| `persist.sys.fkhdr.aosp_force` | 0 | `1` = 在 ColorOS 上也强制走 AOSP 通路（调试用） |
 
 ### 比值封顶上限：App 里实时生效
 
 `hdr_ratio_max`（Settings.System，默认 5.0，范围 1.0–20.0）由界面滑块写入，写进去之后：
 
 - `ratioCap()` 的缓存 TTL 是 1 秒，值一变就打印 `read app ratio cap X -> Y`；
-- watcher 每次唤醒调 `syncRatioCap()`，打印 `app ratio cap X -> Y, applying live`，并按新端点重装 spline（`y=[cap, 1.0]`）；
-- 模块代发的比值都过 `cappedRatio()`，上限调低后当前会话立刻收口。
+- watcher 每次唤醒调 `syncRatioCap()`，打印 `app ratio cap X -> Y, applying live`，并更新已安装 spline 的端点（`y=[cap, 1.0]`）；
+- 活跃 ColorOS 会话在 DPC handler 线程上请求亮度重算，再由实际 nits 产生比值，避免只改发布比值而保留旧亮度。任务执行前检查开关、HDR 状态与会话 generation；尚未捕获 handler 时延后重试；
+- 原生后处理和 GENERIC 兜底的下降目标都设硬上限，平滑旧值不能越过新目标；兜底取面板曲线与 App 上限的较小值。模块代发的比值仍经过 `cappedRatio()`。放宽上限允许提亮，不保证始终达到该值。
 
-实测（Android 15 手机，HDR 播放中拖动滑块）：`dumpsys display` 的 `hdrSdrRatio` 在 cap 5.0 时 4.965725，改成 2.0 后 2.0，改回 5.0 后 4.2025065；每次 1 秒内完成，不需要重启 system_server 或应用。Android 16 / ColorOS 平板没有 spline，比值由厂商驱动发布，上限不截断厂商比值。
-| `persist.sys.fkhdr.video` | 1 | `0` = 不把视频播放算作 HDR 场景 |
-| `persist.sys.fkhdr.hbm` | 1 | `0` = 不主动进 HBM |
-| `persist.sys.fkhdr.aosp_force` | 0 | `1` = 在 ColorOS 上也强制走 AOSP 通路（调试用） |
+历史实测（Android 15 手机，HDR 播放中拖动滑块）：`dumpsys display` 的 `hdrSdrRatio` 在 cap 5.0 时 4.965725，改成 2.0 后 2.0，改回 5.0 后 4.2025065；每次 1 秒内完成，不需要重启 system_server 或应用。该读数不是当前源码的复验。当前上限作用于模块计算的亮度目标、可用 spline 端点、厂商后处理 nit 目标与模块代发比值；厂商完全独立发布的读数是否同步受限，仍需逐 ROM 验证。
 
 旧属性 `persist.sys.fkoscreen.hdr_*` 会自动回落读取。UI 在后台线程持久化并回读；失败时提示检查两个 LSPosed 作用域或授予 root。
 
@@ -207,8 +240,8 @@ su -c 'killall system_server'
 1. **HDR 判定**：焦点窗口、正在播放的媒体会话、SurfaceFlinger 图层 HDR 元数据；退出有 1200ms 迟滞。
 2. **GENERIC 兜底**：捕获设备与亮度请求，按精确 `(float)->float` 签名解析 nits 链，必要时在 `DisplayAdapter` 的 SyncRoot 下发布比值。拿不到锁就放弃写入，不无锁刷新 DeviceInfo。
 3. **专项链**：兼容 AOSP15 `mSdrToHdrRatioSpline` 与 OEM `mHbmData/mHdrBrightnessData.sdrToHdrRatioSpline` 两种形状；x 轴来自运行时面板 nits，曲线工厂优先 `createMonotoneCubicSpline`，再回退 `createLinearSpline`。
-4. **比值语义**：有效输入为 `max(1, nits/sdrNits)` 且不人为封顶；无效输入保留 `Float.NaN`。`Display.isHdrSdrRatioAvailable()` 用 `!Float.isNaN(...)` 判可用，所以 NaN 是合法状态。
-5. **自愈**：watcher 每 400ms 运行、每 3 秒自检；开关关闭时清 pendingRatio / HDR 状态，专项链失效时降级，曲线被换回时重装。
+4. **比值语义**：有效输入按 `max(1, nits/sdrNits)` 计算，再由 `cappedRatio()` 应用模块上限；无效计算保留 `Float.NaN`。发布可用性时的 NaN→1.0 是上文说明的兼容处理，不能当作实际调光能力证明。
+5. **自愈与清理**：watcher 每 400ms 运行、每 3 秒自检；专项链失效时降级，曲线被换回时重装。关闭时使待写任务失效、保留窗口/会话生命周期并恢复本模块拥有的输出；清理后最多监测 5 秒迟到的有限高比值，NaN 保持不可用，新 HDR 会话会取消旧清理。
 6. **量纲安全**：亮度目标由 `aospBoostTarget()` 统一计算；只有曲线有效、clamp 后仍高于 SDR 白点时才提亮。曲线不可用或厂商绝对量纲(0..2047)与 framework 0..1 不一致时保持系统原值，不硬推 `1.0`。
 
 ---
@@ -233,7 +266,7 @@ FkHDR:HdrFix: HDR -> true/false
 | 没有 `init done` | 模块未被 LSPosed 加载；检查作用域和 `apkPath` |
 | `ratio bypass target missing` | 专项链比值接管没装上；GENERIC 仍在，属设计内降级 |
 | `chain -> GENERIC` | 专项链未通过运行时验证，或已主动降级 |
-| `spline install deferred` | 面板配置未就绪或字段形状不支持；watcher 会重试，GENERIC 继续工作 |
+| `spline install deferred` | 面板配置未就绪或字段形状不支持；watcher 会重试，GENERIC 钩子仍保留，但缺可信曲线时不会强推亮度 |
 | `sync root unavailable` | 拒绝无锁写 / 放行原方法，优先保证不崩溃 |
 | `SF layer dump failed` | HDR 证据不可用；清缓存后返回 null，不把旧 true 无限续命 |
 | `ratio direct ... current=NaN` | 当前比值不可用，不是成功上报；检查 nits 链与设备日志 |
@@ -283,7 +316,7 @@ FkHDR:SettingsProviderHook: initialized (module-only whitelist writes)
 
 ### 第二台设备：一加平板 Pro（OPD2404，Android 16 / ColorOS，LSPosed 2.2.1 API 102）
 
-`platform=coloros`：走 OEM 原生驱动 + GENERIC 兜底。Android 16 上 `sdrToHdrSpline=false`（这一版没有 `DisplayDeviceConfig.mSdrToHdrRatioSpline`），专项链按设计不安装。
+`platform=coloros`：该机当时的 Android 16 / ColorOS ROM 走 OEM 原生驱动 + GENERIC 兜底，`sdrToHdrSpline=false`（缺少对应 spline 字段），未安装专项链。这不是所有 Android 16 设备的结论。
 
 ```text
 FkHDR:FkModule: loaded api=102 framework=LSPosed/2.2.1 systemServer=true process=system
@@ -310,6 +343,10 @@ v1.8.0 在同一台平板上复验（探针播放器播 HDR10 测试片）：
 
 ## 验证与 GAP
 
-- 已完成：7 份切片审查 + AOSP15 基线对照；`git diff --check`、`:app:compileReleaseKotlin`、clean release 构建、`aapt2 dump badging` 通过；两台设备实机验收通过（Android 15 手机专项链 ✔ 4.37 / Android 16 平板原生驱动 + GENERIC ✔ 8.51，截图均已存证）；v1.8.0 的全局 SDR 压暗在 Android 16 平板上实测生效（系数 0.2、17 个窗口、退出还原）。
-- 未完成：其它 ROM；Android 16 上 `sdrToHdrRatioSpline` 缺失，专项链在 Android 16 未验证；多显示器实例隔离；仪器化测试；全局 SDR 压暗只覆盖登记在 `mWindowMap` 的窗口，SurfaceView 子图层（视频本身）按设计不压，游戏全屏 Surface 的观感未单独验证；且它只对 CLIENT 合成的图层在面板上生效，DEVICE 合成的应用窗口/输入法/系统 UI 不变暗（原因见「v1.8.1」一节的硬件边界）。
-- 不要把 v1.6.1 的历史实测数值当作本版本验收证据。完整契约见 [docs/aosp-alignment.md](../docs/aosp-alignment.md)。
+- **v1.8.2**：跟踪 ColorOS HDR 活跃期间实际应用的亮度比值，并在退出 HDR 时执行限时恢复，抑制过期提亮目标；主链补充恢复、速切换与重试回归。宿主回归 86/86 通过，release 构建与 Lint 通过。OPD2404 / Android 16 上的停止恢复采样见 [真机回归记录](../docs/device-validation-2026-12-05.md)；该记录的设备 APK 是版本 1.8.1、versionCode 35 的验收构建。
+- **本轮宿主验证（2026-12-05）**：首次 60 项回归通过，系统下限调整后另行复核 API 31/36 加载边界。当前工作区退出恢复改动后的完整宿主回归为 86/86（主链 47、边界 15、legacy 15、播放器 9）；主模块 release 构建与 Lint 通过，0 错误、7 警告。当前源码随后已在 OPD2404 上完成一次 HDR 停止恢复采样，具体范围和时间分辨率见 [真机回归记录](../docs/device-validation-2026-12-05.md)；旧版记录不作为当前实现的证据。测试运行方式和夹具边界见 [tests/README.md](../tests/README.md)。
+- **真机发现后的追加修复**：ColorOS 上限热更新改为 DPC 重算，原生与 fallback 的下降目标均受限。新增 9 项源码回归，完整主链 30/30 通过；主模块重新构建与 Lint 通过（0 错误、7 警告）。媒体生命周期夹具的后台竞争另以测试同步消除，未因此修改生产逻辑。
+- **本轮真机回归**：OPD2404、Android 16 / API 36、ColorOS 16.0.1.301。新 APK 的 20 个有效快照通过，SF nits 比随 cap 5→2→5 约为 5.000007→2.000768→5.000007，device/base ratio 与 SDR 矩阵近似反比对齐；SDR、cap 1、禁用/重新启用、半屏切换、快速重播及 EOF 清理通过。数值是系统逻辑读数，未使用亮度计；原始失败记录与首轮播放器异常场景见 [真机回归记录](../docs/device-validation-2026-12-05.md)。
+- **历史真机样本**：v1.7.6 的 Android 15 / HyperOS 手机与 Android 16 / ColorOS 平板，以及 v1.8.0 的平板 SDR 压暗记录见上文。这些结果只对应当时的版本、设备和 ROM，不能作为本轮源码、所有 Android 12+ 设备或所有功能的验收证据。
+- **仍待验证**：Android 12/12L/13 及本轮未列系统的真机；其它设备、ROM 和框架版本；专项链；多显示器及多用户隔离；仪器化测试；游戏全屏 Surface 的观感。该 OPD2404 ROM 仍缺少 spline；矩阵可见覆盖范围和硬件合成效果需逐设备复核。
+- 宿主夹具无法证明 OEM 反射、Binder/SELinux、面板亮度或 HWC 行为。完整契约见 [docs/aosp-alignment.md](../docs/aosp-alignment.md)。

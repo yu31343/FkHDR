@@ -3,6 +3,7 @@ package io.github.fkhdr.hooks
 import io.github.fkhdr.xp.Xp
 import io.github.fkhdr.xp.XpHelpers
 import java.lang.reflect.Method
+import java.util.IdentityHashMap
 
 /**
  * 全局 SDR 压暗。
@@ -34,16 +35,16 @@ internal object SdrDimmer {
     /** 最多压到 1/20，防止异常比值把屏幕压黑。 */
     private const val MIN_FACTOR = 0.05f
 
-    private val zeros = floatArrayOf(0f, 0f, 0f, 0f)
+    private val zeros = floatArrayOf(0f, 0f, 0f)
     private var setColorTransform: Method? = null
     private var applyTx: Method? = null
     private var txClass: Class<*>? = null
+    private var isSurfaceValid: Method? = null
     private var reflectFailed = false
 
     @Volatile private var factor = 1.0f
-    /** 当前是否已经把颜色矩阵下发到图层（用来决定退出时要不要还原）。 */
-    private var dimActive = false
-    private var lastSignature = 0
+    /** 只记录已提交的矩阵，失败的写入留到下轮重试。 */
+    private val appliedFactors = IdentityHashMap<Any, Float>()
     private var lastLogAt = 0L
 
     /** 供 watcher 判重：当前生效的压暗系数（1.0 = 未压暗）。 */
@@ -55,89 +56,81 @@ internal object SdrDimmer {
      * windows = 当前所有窗口（WindowState, 该窗口自己是不是 HDR）。
      */
     fun update(active: Boolean, ratio: Float, windows: List<Pair<Any, Boolean>>) {
-        val f = if (!active || ratio.isNaN() || ratio <= 1.02f) 1.0f
+        val f = if (!active || !ratio.isFinite() || ratio <= 1.02f) 1.0f
         else Math.max(MIN_FACTOR, 1.0f / ratio)
         synchronized(this) {
-            val sig = signatureOf(windows)
-            if (f >= 0.99f) {
-                // 没有 HDR 时绝不给图层下发颜色矩阵：这条路会强制改变合成路径（本机 screencap
-                // 能直接看出绿通道被吃掉），所以只在需要压暗时用，退出时还原一次 identity。
-                if (!dimActive) {
-                    logStatus(f, windows)
-                    return
+            if (reflectFailed || !ensureReflection()) return
+            val desired = IdentityHashMap<Any, Float>()
+            if (f < 0.99f) {
+                for ((window, isHdr) in windows) {
+                    if (isHdr) continue
+                    val surface = try {
+                        XpHelpers.callMethod(window, "getSurfaceControl")
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
+                    if (surfaceValid(surface)) desired[surface] = f
                 }
-                dimActive = false
-                factor = 1.0f
-                lastSignature = sig
-                apply(1.0f, windows)
+            }
+            val oldSurfaces = appliedFactors.keys.iterator()
+            while (oldSurfaces.hasNext()) {
+                val surface = oldSurfaces.next()
+                if (!surfaceValid(surface)) oldSurfaces.remove()
+                else if (!desired.containsKey(surface)) desired[surface] = 1.0f
+            }
+            val changes = IdentityHashMap<Any, Float>()
+            for ((surface, target) in desired) {
+                if (Math.abs((appliedFactors[surface] ?: 1.0f) - target) >= 0.002f) {
+                    changes[surface] = target
+                }
+            }
+            if (changes.isEmpty()) {
+                factor = appliedFactors.values.minOrNull() ?: 1.0f
+                logStatus(factor, windows)
                 return
             }
-            if (dimActive && Math.abs(f - factor) < 0.002f && sig == lastSignature) {
-                logStatus(f, windows)
-                return
-            }
-            dimActive = true
-            factor = f
-            lastSignature = sig
-            apply(f, windows)
+            apply(changes)
         }
     }
 
-    private fun signatureOf(windows: List<Pair<Any, Boolean>>): Int {
-        var h = windows.size * 31
-        for (w in windows) {
-            h = h * 31 + System.identityHashCode(w.first)
-            h = h * 31 + (if (w.second) 1 else 0)
-        }
-        return h
+    private fun surfaceValid(surface: Any): Boolean = try {
+        isSurfaceValid?.invoke(surface) as? Boolean ?: true
+    } catch (_: Throwable) {
+        true
     }
 
-    @Synchronized
-    private fun apply(f: Float, windows: List<Pair<Any, Boolean>>) {
-        if (reflectFailed) return
-        if (windows.isEmpty()) {
-            logThrottled("no window available")
-            return
-        }
-        if (!ensureReflection()) return
+    private fun apply(changes: Map<Any, Float>) {
         val tx = try {
             txClass!!.getConstructor().newInstance()
         } catch (t: Throwable) {
-            reflectFailed = true
-            Xp.log("$TAG: Transaction() failed: " + t)
+            logThrottled("Transaction() failed: " + t)
             return
         }
-        val matrix = matrixOf(f)
-        var dimmed = 0
-        var skipped = 0
-        var failed = 0
-        for ((w, isHdr) in windows) {
-            if (isHdr) {
-                skipped++
-                continue
-            }
-            val sc = try {
-                XpHelpers.callMethod(w, "getSurfaceControl")
-            } catch (_: Throwable) {
-                null
-            } ?: continue
-            try {
-                setColorTransform!!.invoke(tx, sc, matrix, zeros)
-                dimmed++
-            } catch (t: Throwable) {
-                failed++
-                logThrottled("setColorTransform failed: " + t)
-            }
-        }
+        val queued = IdentityHashMap<Any, Float>()
         try {
+            for ((surface, target) in changes) {
+                try {
+                    setColorTransform!!.invoke(tx, surface, matrixOf(target), zeros)
+                    queued[surface] = target
+                } catch (t: Throwable) {
+                    logThrottled("setColorTransform failed: " + t)
+                }
+            }
             applyTx!!.invoke(tx)
+            for ((surface, target) in queued) {
+                if (target >= 0.99f) appliedFactors.remove(surface)
+                else appliedFactors[surface] = target
+            }
+            factor = appliedFactors.values.minOrNull() ?: 1.0f
+            Xp.log("$TAG: sdr dim factor=" + fmt(factor) + " on " + appliedFactors.size + " window(s)")
         } catch (t: Throwable) {
             logThrottled("apply() failed: " + t)
+        } finally {
+            try {
+                (tx as? AutoCloseable)?.close()
+            } catch (_: Throwable) {
+            }
         }
-        Xp.log(
-            "$TAG: sdr dim factor=" + fmt(f) + " on " + dimmed + " window(s), skipped " +
-                skipped + " hdr window(s), failed " + failed + " of " + windows.size
-        )
     }
 
     /** 系数和窗口集合都没变时的低频心跳，便于确认链路还活着。 */
@@ -154,6 +147,11 @@ internal object SdrDimmer {
             val scCls = Class.forName("android.view.SurfaceControl")
             val tx = Class.forName("android.view.SurfaceControl\$Transaction", false, scCls.classLoader)
             txClass = tx
+            isSurfaceValid = try {
+                scCls.getMethod("isValid")
+            } catch (_: NoSuchMethodException) {
+                null
+            }
             setColorTransform = tx.getMethod(
                 "setColorTransform", scCls, FloatArray::class.java, FloatArray::class.java
             )
@@ -166,20 +164,11 @@ internal object SdrDimmer {
         }
     }
 
-    /**
-     * 4x4 颜色矩阵：RGB 对角缩到 f、alpha 保持 1。
-     * f 是亮度比（= 1/ratio），和 AOSP OutputLayer 里 dimmingRatio 的口径一致。
-     * 内存布局按本机 native 的列主序排法写：本机把这 16 个 float 的前 9 个按「列主序 3x3」解释，
-     * 下标 0,1,2 = 第 0 列（m00,m10,m20），3,4,5 = 第 1 列，6,7,8 = 第 2 列。按行主序填
-     * （0,5,10）会把绿通道系数放到 m21、绿被压成 0（实测屏幕发紫），所以对角必须写在下标 0/4/8 上。
-     */
+    /** SurfaceControl 使用列主序 3x3 矩阵；RGB 对角位于 0/4/8。 */
     private fun matrixOf(f: Float): FloatArray = floatArrayOf(
         f, 0f, 0f,
         0f, f, 0f,
-        0f, 0f, f,
-        0f, 0f, 0f,
-        0f, 0f, 0f,
-        1f
+        0f, 0f, f
     )
 
     private fun fmt(v: Float): String = String.format(java.util.Locale.US, "%.3f", v)

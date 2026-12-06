@@ -4,6 +4,8 @@
 
 ## 文件
 
+`fkoscreen_diag.sh` 在设备上采集诊断信息，默认生成 `/sdcard/fkoscreen_diag.tar`；tar 不可用时生成真正的 `.zip`。打包或复制失败会返回非零状态，并保留 `/data/local/tmp/fkodiag` 中的原始资料。
+
 `0001-feat-hdr-SDR-HDR-1.5625.patch` —— 单个提交，基于上游 HEAD `d1a0e65`
 
 ```

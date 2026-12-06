@@ -51,6 +51,8 @@ public class MainActivity extends Activity
     private MediaSession session;
     private Surface surface;
     private String pendingPath;
+    private volatile long playbackRequestId;
+    private volatile long engineRequestId;
 
     private boolean halfMode = false;
 
@@ -165,10 +167,7 @@ public class MainActivity extends Activity
             setWindowColorMode(2);
             playFile(HDR_PATH);
         });
-        btnStop.setOnClickListener(v -> {
-            doStop();
-            setWindowColorMode(0);
-        });
+        btnStop.setOnClickListener(v -> doStop());
     }
 
     /** 设置窗口 colorMode：0=SDR，2=COLOR_MODE_HDR */
@@ -252,6 +251,7 @@ public class MainActivity extends Activity
 
     // ── 播放控制 ────────────────────────────────────────────
     private void playFile(String path) {
+        playbackRequestId++;
         currentFile = path;
         frames = 0;
         ptsUs = 0;
@@ -277,16 +277,21 @@ public class MainActivity extends Activity
     }
 
     private void startEngine(Surface s, String path) {
+        engineRequestId = playbackRequestId;
         engine.start(s, path);
-        updateSessionState(PlaybackState.STATE_PLAYING);
+        updateSessionState(engine.isRunning()
+                ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_STOPPED);
         refreshStatus();
     }
 
     private void doStop() {
+        playbackRequestId++;
+        pendingPath = null;
         engine.stop();
         updateSessionState(PlaybackState.STATE_STOPPED);
         // 清屏：把 SurfaceView 图层撤掉，避免上一帧的 HDR 静态元数据残留在 SF 图层里
         surfaceView.setVisibility(View.INVISIBLE);
+        setWindowColorMode(0);
         engineState = "STOPPED";
         refreshStatus();
     }
@@ -319,8 +324,17 @@ public class MainActivity extends Activity
     // ── PlayerEngine.Listener ──────────────────────────────
     @Override
     public void onState(String state) {
-        engineState = state;
-        ui.post(this::refreshStatus);
+        long requestId = engineRequestId;
+        ui.post(() -> {
+            // Requests waiting for a new Surface also invalidate old engine callbacks.
+            if (requestId != playbackRequestId || !state.equals(engine.getState())) return;
+            engineState = state;
+            if (state.equals("ENDED") || state.equals("ERROR")) {
+                doStop();
+            } else {
+                refreshStatus();
+            }
+        });
     }
 
     @Override
@@ -528,6 +542,7 @@ public class MainActivity extends Activity
             }
             session = null;
         }
+        ui.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
 }

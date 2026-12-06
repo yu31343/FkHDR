@@ -1,5 +1,6 @@
-# FkHDR 不使用混淆（isMinifyEnabled = false），此文件仅为 AGP 配置占位。
--keep class io.github.fkhdr.** { *; }
-# libxposed API 102：入口类由框架按 META-INF/xposed/java_init.list 反射实例化，
-# 一旦开启混淆必须保证类名与无参构造器不被改名。
--keep,allowoptimization,allowobfuscation public class * extends io.github.libxposed.api.XposedModule { public <init>(); }
+# libxposed API 102 reads this exact name from META-INF/xposed/java_init.list.
+# Keep its callbacks for framework reflection, but allow R8 to optimize their code.
+-keep,allowoptimization class io.github.fkhdr.FkModule { *; }
+
+# This launcher activity is also named by AndroidManifest.xml.
+-keep,allowoptimization class io.github.fkhdr.ui.MainActivity { *; }
