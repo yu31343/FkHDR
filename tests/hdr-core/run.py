@@ -59,6 +59,8 @@ CASES = (
     "coloros_restore_reentrant",
     "coloros_exit_old_baseline",
     "window_exit_recheck",
+    "hdr_metadata_cadence",
+    "coloros_window_entry_recheck",
     "coloros_exit_final_sample_before_arm",
     "coloros_exit_final_sample_after_arm",
     "coloros_exit_final_sample_before_watcher",

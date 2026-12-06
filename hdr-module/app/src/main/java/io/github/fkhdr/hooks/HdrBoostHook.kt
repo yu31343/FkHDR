@@ -87,6 +87,8 @@ object HdrBoostHook {
     private const val CODE_GET_HDR_STATE = 21012
     private const val SF_TOKEN = "android.ui.ISurfaceComposer"
     private const val POLL_MS = 400L
+    private const val HDR_METADATA_IDLE_MS = 2000L
+    private const val HDR_METADATA_RETRY_MS = 800L
     /** 类原生退出迟滞：HDR 消失后继续维持这么久才回落，消除瞬时闪烁 */
     private const val HDR_EXIT_HOLD_MS = 1200L
     /** 只剩窗口信号、SF 已确认没有 HDR 图层时，最多还信它多久 */
@@ -2789,13 +2791,8 @@ object HdrBoostHook {
         }
     }
 
-    /**
-     * 前台是否正在播放带 HDR 元数据的媒体。
-     *
-     * 只认「前台包名处于 PLAYING 的 MediaSession」+「SF 图层带 HDR 元数据」；
-     * 暂停会话、纯音频会话和没有 HDR 证据的 SDR 视频都不提亮。
-     */
-    private fun videoPlaying(): Boolean {
+    /** 前台播放只用于复查时机，启用 HDR 仍需要内容或窗口证据。 */
+    private fun foregroundMediaPlaying(): Boolean {
         if (!videoEnabled()) return false
         val now = android.os.SystemClock.elapsedRealtime()
         val it = playingPkgs.entries.iterator()
@@ -2804,17 +2801,7 @@ object HdrBoostHook {
             if (now - e.value > 30000L) it.remove()
         }
         val pkg = focusedPackage() ?: return false
-        if (!playingPkgs.containsKey(pkg)) return false
-        // 还必须有 HDR 内容证据；普通 SDR 视频/音频一律不提亮。
-        // ★ 关键闸门：必须拿到「HDR 内容」证据，普通 SDR 视频一律不提亮。
-        // 证据来自 SurfaceFlinger：图层携带 HDR 元数据时 SF 才认为在放 HDR
-        // （与 HWC 是否支持 HDR 无关）。transact(21012) 就是 ColorOS 自己用的那条。
-        val hdr = sfLayerHasHdrMetadata()
-        if (hdr == true) return true
-        logEvery("sdrsafe", 5000L) {
-            "$TAG: playing media without HDR content -> no boost (SDR safe, hdrLayer=" + hdr + ")"
-        }
-        return false
+        return playingPkgs.containsKey(pkg)
     }
 
     // ── G. HDR 内容证据：SurfaceFlinger 图层元数据 ──────────
@@ -2824,8 +2811,8 @@ object HdrBoostHook {
     // 而 SDR 片源全部是 types=0。这是与播放器实现无关、且不依赖 HWC 支持 HDR 的硬证据。
     // （ColorOS 的 transact(21012) 不行：它要求真正进入 HDR 合成，本机 HWC 不支持，恒 0。）
     //
-    // 成本控制：只在前台应用有正在播放的媒体会话时查询 SF；结果缓存 2s；
-    // 管道并发读取、命中即停，避免 237KB 全量解析和管道阻塞。
+    // 空闲时保留 2 秒缓存。ColorOS 有 HDR 窗口、前台播放或已在 HDR 时，按 watcher
+    // 周期刷新，避免首帧或撤层继续沿用旧证据。失败仍按 800 ms 退避。
     @Volatile private var hdrMetaCache: Boolean? = null
     @Volatile private var hdrMetaAt = 0L
     @Volatile private var hdrQueryAt = 0L
@@ -2835,13 +2822,14 @@ object HdrBoostHook {
     private val watcherPending = java.util.concurrent.atomic.AtomicBoolean(false)
     private val lifecycleRecheckGen = java.util.concurrent.atomic.AtomicLong(0L)
 
-    private fun sfLayerHasHdrMetadata(): Boolean? {
+    private fun sfLayerHasHdrMetadata(fast: Boolean): Boolean? {
         val now = android.os.SystemClock.elapsedRealtime()
         val cached = hdrMetaCache
-        val pending = recheckPending.get()
-        if (!pending && cached != null && now - hdrMetaAt < 2000L) return cached
-        if (recheckPending.compareAndSet(true, false)) hdrQueryAt = 0L
-        if (now - hdrQueryAt < 800L) return null
+        val maxAge = if (fast) POLL_MS else HDR_METADATA_IDLE_MS
+        if (!recheckPending.getAndSet(false)) {
+            if (cached != null && now - hdrMetaAt < maxAge) return cached
+            if (cached == null && now - hdrQueryAt < HDR_METADATA_RETRY_MS) return null
+        }
         hdrQueryAt = now
         val v = querySfLayerHdr()
         if (v == null) {
@@ -2940,7 +2928,8 @@ object HdrBoostHook {
         val event = lifecycleRecheckGen.incrementAndGet()
         val gen = stateGen
         recheckNow()
-        if (lost) trailHandler.postDelayed({
+        // 首个 HDR buffer 和最后一个 HDR buffer 都可能在窗口或媒体事件之后才提交。
+        if (lost || (platform == PLAT_COLOROS && !aospMode)) trailHandler.postDelayed({
             if (event == lifecycleRecheckGen.get() && gen == stateGen) recheckNow()
         }, 250L)
     }
@@ -3127,6 +3116,7 @@ object HdrBoostHook {
     // ── 状态机 ──────────────────────────────────────────────
     private fun startWatcher() {
         Thread {
+            var lastHdrFocus: Boolean? = null
             while (true) {
                 try {
                     if (!enabled()) {
@@ -3149,6 +3139,7 @@ object HdrBoostHook {
                             hdrMetaCache = null
                             hdrMetaAt = 0L
                             hdrQueryAt = 0L
+                            lastHdrFocus = null
                         }
                         trailHandler.removeCallbacks(trailRunnable)
                         pendingRatio.set(null)
@@ -3208,8 +3199,18 @@ object HdrBoostHook {
                             }
                         }
                         val focus = focusedWindowHdr()
-                        val video = videoPlaying()
-                        val sfMeta = sfLayerHasHdrMetadata()
+                        val colorOs = platform == PLAT_COLOROS && !aospMode
+                        if (colorOs && focus != null && focus != lastHdrFocus) {
+                            if (focus || lastHdrFocus == true) recheckLifecycle(lost = !focus)
+                            lastHdrFocus = focus
+                        }
+                        val mediaPlaying = foregroundMediaPlaying()
+                        val fastCheck = colorOs && (hdrOn || focus == true || mediaPlaying || hdrWindows.isNotEmpty())
+                        val sfMeta = sfLayerHasHdrMetadata(fastCheck)
+                        val video = mediaPlaying && sfMeta == true
+                        if (mediaPlaying && !video) logEvery("sdrsafe", 5000L) {
+                            "$TAG: playing media without HDR content (hdrLayer=" + sfMeta + ")"
+                        }
                         val contentEvidence = video || sfMeta == true
                         val base = when {
                             sfMeta == true -> true

@@ -394,7 +394,9 @@ private fun disabledMediaLifecycle() {
         (get("recheckPending") as java.util.concurrent.atomic.AtomicBoolean).set(false)
         set("hdrMetaCache", true)
         set("hdrMetaAt", SystemClock.elapsedRealtime())
-        check(call("videoPlaying") == true) { "Re-enabling lost ongoing HDR media" }
+        check(call("foregroundMediaPlaying") == true && call("sfLayerHasHdrMetadata", false) == true) {
+            "Re-enabling lost ongoing HDR media"
+        }
         Xp.invokeAfter(MediaStack::class.java, "removeSession", stack, second)
         check(!playing.containsKey("regression.test"))
     } finally {
@@ -977,6 +979,61 @@ private fun windowExitRecheck() {
     check(!windows.contains(client) && get("hdrMetaCache") == null) { "Removed HDR window left cached evidence alive" }
 }
 
+private fun hdrMetadataCadence() {
+    fun cache(value: Boolean) {
+        set("hdrMetaCache", value)
+        set("hdrMetaAt", SystemClock.elapsedRealtime())
+        set("hdrQueryAt", SystemClock.elapsedRealtime())
+    }
+
+    for (previousEvidence in listOf(false, true)) {
+        cache(previousEvidence)
+        SystemClock.now += 399L
+        check(call("sfLayerHasHdrMetadata", true) == previousEvidence)
+        SystemClock.now += 1L
+        check(call("sfLayerHasHdrMetadata", false) == previousEvidence)
+        check(call("sfLayerHasHdrMetadata", true) == null) {
+            "Fast HDR check reused stale evidence or hit the failure backoff"
+        }
+        val failedAt = SystemClock.elapsedRealtime()
+        check(get("hdrQueryAt") == failedAt) { "Fast check did not query SurfaceFlinger" }
+        SystemClock.now += 799L
+        check(call("sfLayerHasHdrMetadata", true) == null && get("hdrQueryAt") == failedAt)
+        SystemClock.now += 1L
+        check(call("sfLayerHasHdrMetadata", true) == null && get("hdrQueryAt") == SystemClock.elapsedRealtime())
+    }
+
+    cache(false)
+    SystemClock.now += 1999L
+    check(call("sfLayerHasHdrMetadata", false) == false)
+    SystemClock.now += 1L
+    check(call("sfLayerHasHdrMetadata", false) == null && get("hdrQueryAt") == SystemClock.elapsedRealtime())
+    SystemClock.now += 1L
+    call("recheckNow")
+    check(call("sfLayerHasHdrMetadata", false) == null && get("hdrQueryAt") == SystemClock.elapsedRealtime()) {
+        "An explicit HDR lifecycle event did not bypass the query backoff"
+    }
+}
+
+private fun colorosWindowEntryRecheck() {
+    set("platform", "coloros")
+    set("aospMode", false)
+    XpHelpers.classes["com.android.server.wm.WindowManagerService"] = Wms::class.java
+    check((call("hookWindowManager", HdrBoostHook::class.java.classLoader) as Int) > 0)
+    val service = Wms(false)
+    val session = Any()
+    val client = Any()
+    set("hdrMetaCache", false)
+    Xp.invokeAfter(Wms::class.java, "relayoutWindow", service, session, client, Attributes(true), 0, 0, 0)
+    check(get("hdrMetaCache") == null)
+    // The first check can still see SDR before the first HDR buffer is composed.
+    set("hdrMetaCache", false)
+    Handler.advanceBy(249L)
+    check(get("hdrMetaCache") == false)
+    Handler.advanceBy(1L)
+    check(get("hdrMetaCache") == null) { "HDR window entry missed its trailing SurfaceFlinger recheck" }
+}
+
 private fun colorosExitFinalSampleRace(beforeArm: Boolean) {
     set("aospMode", false)
     registerColorosPipeline()
@@ -1093,6 +1150,8 @@ fun main(args: Array<String>) {
         "coloros_restore_reentrant" -> colorosRestoreReentrant()
         "coloros_exit_old_baseline" -> colorosExitOldBaseline()
         "window_exit_recheck" -> windowExitRecheck()
+        "hdr_metadata_cadence" -> hdrMetadataCadence()
+        "coloros_window_entry_recheck" -> colorosWindowEntryRecheck()
         "coloros_exit_final_sample_before_arm" -> colorosExitFinalSampleRace(true)
         "coloros_exit_final_sample_after_arm" -> colorosExitFinalSampleRace(false)
         "coloros_exit_final_sample_before_watcher" -> colorosExitFinalSampleBeforeWatcher()
